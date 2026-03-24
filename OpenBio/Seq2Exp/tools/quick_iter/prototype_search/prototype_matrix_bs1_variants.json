@@ -1,0 +1,48 @@
+[
+  {
+    "case_name": "center_protected_scale_mixture_bs1",
+    "model_name": "CenterProtectedScaleMixtureModel",
+    "group": "aggregation",
+    "overrides": [
+      "model.span_sizes=[4,8,16,32,64]",
+      "model.center_keep_len=2000",
+      "model.center_latent_tokens=16",
+      "model.distal_latent_tokens=16",
+      "model.center_span_sizes=[4,8,16,32]"
+    ]
+  },
+  {
+    "case_name": "signal_conditioned_scale_mixture_bs1",
+    "model_name": "SignalConditionedScaleMixtureModel",
+    "group": "aggregation",
+    "overrides": [
+      "model.span_sizes=[4,8,16,32,64]",
+      "model.scale_gate_hidden_dim=128"
+    ]
+  },
+  {
+    "case_name": "distal_signal_pruning_bs1",
+    "model_name": "DistalSignalPruningModel",
+    "group": "filtering",
+    "overrides": [
+      "model.span_sizes=[4,8,16,32,64]",
+      "model.center_keep_len=2000",
+      "model.distal_keep_ratio=0.25",
+      "model.fine_span_sizes=[4,8,16]",
+      "model.coarse_span_sizes=[32,64]"
+    ]
+  },
+  {
+    "case_name": "promoter_distal_budgeted_bs1",
+    "model_name": "PromoterDistalBudgetedModel",
+    "group": "aggregation",
+    "overrides": [
+      "model.span_sizes=[4,8,16,32,64]",
+      "model.center_keep_len=2000",
+      "model.promoter_latent_tokens=16",
+      "model.distal_latent_tokens=16",
+      "model.promoter_span_sizes=[4,8,16]",
+      "model.distal_span_sizes=[16,32,64]"
+    ]
+  }
+]

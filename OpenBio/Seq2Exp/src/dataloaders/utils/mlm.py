@@ -1,11 +1,36 @@
+"""
+MLM 样本构造工具。
+
+这个文件负责把一条 token 序列改造成 masked language modeling 训练样本：
+- `data` 是被随机 mask/替换后的输入；
+- `target` 只在被选中位置保留监督信号。
+"""
+
 import torch
 
 
 def mlm_getitem(seq, mlm_probability=0.15, contains_eos=False, tokenizer=None, eligible_replacements=None):
-    """Helper method for creating MLM input / target.
+    """
+    把一条 token 序列转成 MLM 输入和标签。
 
-    Adapted from:
-    https://github.com/huggingface/transformers/blob/14666775a296a76c88e1aa686a9547f393d322e2/src/transformers/data/data_collator.py#L751
+    输入:
+        seq:
+            shape=(L,) 的 `LongTensor`。
+        mlm_probability:
+            float，每个位置被选中参与 MLM 的概率。
+        contains_eos:
+            bool，若为 True，会先去掉最后一个 eos token。
+        tokenizer:
+            tokenizer 实例，用于获取 mask/pad token id。
+        eligible_replacements:
+            可选 Tensor，shape 常见为 `(V,)`，表示允许被随机替换的 token 集合。
+
+    输出:
+        data:
+            shape=(L,) 或 `(L-1,)` 的 `LongTensor`，MLM 输入。
+        target:
+            与 `data` 同 shape 的 `LongTensor`。
+            只有被 mask 的位置保留真实标签，其余位置为 `pad_token_id`。
     """
     data = seq[:-1].clone() if contains_eos else seq.clone()  # remove eos, if applicable
     target = data.clone()

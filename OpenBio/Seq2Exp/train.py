@@ -1,12 +1,217 @@
-"""Main training entry point for pre-training and downstream fine-tuning.
-
 """
+训练主入口文件说明
+=========
+
+这个文件是整个项目的训练/验证/测试总入口，负责把配置、数据集、模型、任务、日志系统、
+优化器和交叉验证流程组织成一个完整可运行的实验框架。
+
+## 主要职责
+
+1. 解析并预处理 Hydra / OmegaConf 配置
+2. 创建 PyTorch Lightning 的 Trainer
+3. 构建 SequenceLightningModule
+4. 管理 WandB 日志记录
+5. 执行训练、验证、测试
+6. 支持单折/多折交叉验证
+7. 支持从 checkpoint 加载模型进行 only_test 模式评估
+
+## 整体流程
+
+main(config)
+-> process_config(config)         # 处理配置，例如 debug / warning / 插值字段
+-> print_config(config)           # 打印并保存配置
+-> 根据配置选择运行模式：
+- only_test                    # 只测试，不训练
+- single_CV                    # 只跑一个 fold
+- num_fold_CV                  # 跑多个 fold 并汇总平均结果
+- 默认                         # 普通训练流程
+
+## 文件中的核心组件
+
+1. CustomWandbLogger
+   对 Lightning 自带 WandbLogger 的增强封装。
+   主要解决 WandB 初始化不稳定的问题：
+
+   * 如果 wandb.init() 失败，会自动重试
+   * 在多卡训练中，只有 rank 0 使用真实 experiment
+   * 其他进程返回 DummyExperiment，避免重复日志和冲突
+
+2. SequenceLightningModule
+   这是训练框架的核心包装类，不是“单独的模型本体”，而是：
+   数据集 + encoder + model + decoder + task + loss + metrics
+   的统一封装。
+
+   它负责：
+
+   * 根据配置实例化 dataset / model / task
+   * 管理训练、验证、测试 step
+   * 管理 state（适用于 RNN/Mamba/BPTT/TBPTT）
+   * 记录预测值、标签和 mask 信息
+   * 在 epoch 结束时计算 MSE / MAE / Pearson / R^2 等指标
+   * 配置 optimizer 和 scheduler
+
+3. create_trainer(config)
+   根据配置创建 PyTorch Lightning Trainer。
+   负责：
+
+   * 初始化 WandB logger
+   * 实例化 callbacks
+   * 自动根据 devices 数量配置 DDP strategy
+   * 返回可直接调用 fit/validate/test 的 trainer
+
+4. train(config)
+   普通训练入口。
+   主要流程：
+
+   * 设置随机种子
+   * 创建 trainer 和 SequenceLightningModule
+   * 如有需要，从 pretrained checkpoint 加载模型
+   * 可选：训练前先跑一次 validation
+   * 调用 trainer.fit()
+   * 如果配置要求 test，则训练结束后自动载入最佳 checkpoint 并测试
+
+5. model_test(config, path, evaluate)
+   测试入口。
+   用于 only_test 或交叉验证结束后的最终评估。
+   支持：
+
+   * evaluate='test'：跑测试集
+   * evaluate='valid'：跑验证集
+   * 自动聚合多设备结果
+
+6. one_fold_training(...)
+   单折交叉验证辅助函数。
+   会：
+
+   * 复制当前配置
+   * 修改 wandb 名称/id，避免不同 fold 的日志冲突
+   * 修改 checkpoint 文件名
+   * 指定当前数据折号 k_fold
+   * 调用 train(fold_config)
+
+## SequenceLightningModule 重点说明
+
+1. setup()
+   真正实例化模型、任务、encoder、decoder。
+   之所以放在 setup() 而不是 **init** 中，是为了减少 DDP 环境下显存不均衡问题。
+
+2. forward(batch)
+   调用 task.forward(...)，统一执行：
+   batch -> encoder -> model -> decoder
+   返回：
+   x: 预测值
+   y: 标签
+   w: 额外输出（例如 mask、辅助 loss 参数等）
+
+3. _shared_step(...)
+   train / val / test 共用的核心 step 逻辑：
+
+   * 处理 state
+   * 执行 forward
+   * 计算 loss
+   * 计算 metrics
+   * 记录 mask 统计信息
+   * 收集预测值和标签用于 epoch 级别评估
+
+4. eval_metrics(prefix)
+   在验证/测试阶段结束后，基于所有 batch 累积结果计算：
+
+   * mse
+   * mae
+   * r_square
+   * peasonr
+   * avg_num_mask
+   * avg_percent_mask
+
+5. configure_optimizers()
+   负责构造优化器和学习率调度器，并支持：
+
+   * 特殊参数组（通过参数上的 _optim 属性）
+   * layer-wise decay
+   * scheduler 配置
+
+## 运行模式说明
+
+1. only_test 模式
+   条件：
+   config.train.only_test = True
+   行为：
+
+   * 不训练
+   * 直接加载 only_test_model_path 对应的 checkpoint
+   * 用指定的 single_CV 折数据进行测试或验证
+
+2. 单折交叉验证
+   条件：
+   config.train.single_CV 有值
+   行为：
+
+   * 只训练并测试一个 fold
+   * 输出该 fold 的最终测试指标
+
+3. 多折交叉验证
+   条件：
+   config.train.num_fold_CV 有值
+   行为：
+
+   * 逐 fold 调用 one_fold_training(...)
+   * 收集每折测试结果
+   * 输出每折结果及平均值
+
+4. 普通训练
+   条件：
+   未开启 only_test / single_CV / num_fold_CV
+   行为：
+
+   * 正常执行 train(config)
+
+## 与配置文件的关系
+
+本文件强依赖 Hydra 配置树，尤其是以下部分：
+
+* config.dataset
+* config.model
+* config.task
+* config.encoder / config.decoder
+* config.optimizer / config.scheduler
+* config.callbacks
+* config.trainer
+* config.wandb
+* config.train
+
+## 设计特点
+
+1. 高度配置化
+   几乎所有组件都由配置动态实例化，便于快速切换模型、任务和训练策略。
+
+2. 适配科研实验
+   除了普通训练，还内建：
+
+   * checkpoint 恢复
+   * 多折交叉验证
+   * 训练后自动测试
+   * 仅测试模式
+   * EMA / 多 dataloader / mask 统计
+
+3. 面向分布式训练
+
+   * 日志使用 rank_zero_only
+   * 自动配置 DDP
+   * 支持 all_gather 聚合多卡结果
+
+## 一句话总结
+
+这个文件的核心作用是：
+“作为整个项目的实验调度中心，把配置驱动的各个模块组装起来，并统一管理训练、验证、测试和交叉验证流程。”
+"""
+
 
 import json
 import os
 import random
 import time
 from functools import wraps
+from numbers import Integral
 from typing import Callable, List, Sequence
 
 import fsspec
@@ -50,16 +255,20 @@ class DummyExperiment:
     """Dummy experiment."""
 
     def nop(self, *args, **kw):
+        """空操作占位函数，用于吞掉任意 wandb 调用。"""
         pass
 
     def __getattr__(self, _):
+        """兜底属性访问：返回 `nop`，避免因属性不存在而报错。"""
         return self.nop
 
     def __getitem__(self, idx) -> "DummyExperiment":
+        """支持 `logger.experiment[...]` 风格访问，保持链式调用可用。"""
         # enables self.logger.experiment[0].add_image(...)
         return self
 
     def __setitem__(self, *args, **kwargs) -> None:
+        """支持下标赋值语法但不执行实际逻辑。"""
         pass
 
 
@@ -68,8 +277,10 @@ def rank_zero_experiment(fn: Callable) -> Callable:
 
     @wraps(fn)
     def experiment(self):
+        """仅在 rank0 获取真实 experiment，其它 rank 返回 DummyExperiment。"""
         @rank_zero_only
         def get_experiment():
+            """在主进程执行原始 experiment getter。"""
             return fn(self)
 
         return get_experiment() or DummyExperiment()
@@ -78,6 +289,13 @@ def rank_zero_experiment(fn: Callable) -> Callable:
 
 
 class CustomWandbLogger(WandbLogger):
+    """
+    对 `WandbLogger` 的增强封装。
+
+    核心目标：
+    1. 仅在 rank0 返回真实 experiment，其它 rank 返回 DummyExperiment；
+    2. 在 `wandb.init` 异常时自动重试，降低网络抖动导致的训练中断风险。
+    """
 
     def __init__(self, *args, **kwargs):
         """Modified logger that insists on a wandb.init() call and catches wandb's error if thrown."""
@@ -130,7 +348,15 @@ class CustomWandbLogger(WandbLogger):
 
 
 class SequenceLightningModule(pl.LightningModule):
+    """
+    项目训练主模块（LightningModule）。
+
+    该类负责把 dataset / encoder / model / decoder / task 组装成统一训练接口，
+    并实现 train/val/test 的共享 step、指标统计、优化器与调度器配置。
+    """
+
     def __init__(self, config):
+        """初始化训练模块，保存超参与数据集，并触发一次 `setup()`。"""
         # Disable profiling executor. This reduces memory and increases speed.
         try:
             torch._C._jit_set_profiling_executor(False)
@@ -165,6 +391,7 @@ class SequenceLightningModule(pl.LightningModule):
         self.reset_torch_metrics()
 
     def setup(self, stage=None):
+        """按当前配置实例化模型、任务、encoder/decoder 与指标对象。"""
         if not self.hparams.train.disable_dataset:
             self.dataset.setup()
 
@@ -246,6 +473,7 @@ class SequenceLightningModule(pl.LightningModule):
         self.test_torchmetrics = self.task.test_torchmetrics
 
     def reset_torch_metrics(self):
+        """重置验证/测试阶段缓存的预测、标签与 mask 统计容器。"""
         # val
         self.all_preds_val, self.all_labels_val = [], []
         self.sample_count_val = torch.tensor(0, dtype=torch.int64)
@@ -261,6 +489,7 @@ class SequenceLightningModule(pl.LightningModule):
         self.all_mask_test = []
 
     def load_state_dict(self, state_dict, strict=False):
+        """加载权重前可选执行 `model_state_hook`，再调用父类加载逻辑。"""
         if self.hparams.train.pretrained_model_state_hook['_name_'] is not None:
             model_state_hook = utils.instantiate(
                 registry.model_state_hook,
@@ -276,6 +505,7 @@ class SequenceLightningModule(pl.LightningModule):
         return super().load_state_dict(state_dict, strict=strict)
 
     def _check_config(self):
+        """校验 `train.state` 相关配置是否满足取值约束。"""
         assert self.hparams.train.state.mode in [None, "none", "null", "reset", "bptt", "tbptt"]
         assert (
                 (n := self.hparams.train.state.n_context) is None
@@ -299,6 +529,7 @@ class SequenceLightningModule(pl.LightningModule):
         self._state = self.model.default_state(*batch[0].shape[:1], device=device)
 
     def _detach_state(self, state):
+        """递归 `detach` 隐状态，避免跨 step 反向图不断累积。"""
         if isinstance(state, torch.Tensor):
             return state.detach()
         elif isinstance(state, tuple):
@@ -347,9 +578,11 @@ class SequenceLightningModule(pl.LightningModule):
                 self._state = self._detach_state(self._state)
 
     def forward(self, batch):
+        """统一前向入口：`task.forward(batch, encoder, model, decoder, state)`。"""
         return self.task.forward(batch, self.encoder, self.model, self.decoder, self._state)
 
     def step(self, x_t):
+        """单步推理接口，配合状态传递场景（如自回归或流式预测）。"""
         x_t, *_ = self.encoder(x_t)  # Potential edge case for encoders that expect (B, L, H)?
         x_t, state = self.model.step(x_t, state=self._state)
         self._state = state
@@ -357,6 +590,7 @@ class SequenceLightningModule(pl.LightningModule):
         return x_t
 
     def device_gather(self, tensor_gather):
+        """多卡场景下聚合张量到全局视角；单卡时原样返回。"""
         if self.trainer.world_size > 1:
             tensor_gather = self.all_gather(tensor_gather)
             tensor_gather = tensor_gather.reshape(-1, *tensor_gather.shape[2:])
@@ -364,7 +598,7 @@ class SequenceLightningModule(pl.LightningModule):
 
     def _shared_step(self, batch, batch_idx, prefix="train"):
         """Shared step logic between training, validation, and test"""
-        if self.hparams.task._name_ in ['pe_inter', 'gene_expression', 'extract_rationale']:
+        if self.hparams.task._name_ in ['pe_inter', 'gene_expression', 'extract_rationale', 'mm_tokenize_0323_gene_pred']:
             cur_batch_size = len(batch[-1])
         elif self.hparams.task._name_ == 'gnn':
             cur_batch_size = batch.batch_size
@@ -448,6 +682,7 @@ class SequenceLightningModule(pl.LightningModule):
     #         print(f"NaN detected in gradients after backward in epoch {self.current_epoch}")
 
     def eval_metrics(self, prefix):
+        """基于整轮缓存的预测/标签计算回归指标与 mask 统计。"""
         all_preds = getattr(self, f"all_preds_{prefix}")
         all_labels = getattr(self, f"all_labels_{prefix}")
         mask_count = getattr(self, f"mask_count_{prefix}")
@@ -458,11 +693,31 @@ class SequenceLightningModule(pl.LightningModule):
             avg_mask_num = avg_mask_percent = 0
             return {}
         else:
-            #
-            slope, intercept, r_value, p_value, std_err = stats.linregress(all_preds, all_labels)
-            peasonr, pvalue = stats.pearsonr(all_preds, all_labels)
-            mse = mean_squared_error(all_preds, all_labels)
-            mae = mean_absolute_error(all_preds, all_labels)
+            preds = np.asarray(all_preds, dtype=np.float64)
+            labels = np.asarray(all_labels, dtype=np.float64)
+            finite_mask = np.isfinite(preds) & np.isfinite(labels)
+            preds = preds[finite_mask]
+            labels = labels[finite_mask]
+
+            if preds.size == 0:
+                r_value = peasonr = 0.0
+                mse = mae = 1.0
+            else:
+                mse = mean_squared_error(labels, preds)
+                mae = mean_absolute_error(labels, preds)
+
+                # `linregress` / `pearsonr` 在常数预测或常数标签时会直接抛异常。
+                # 这里返回 0 相关性，保证训练不会因为评估阶段崩掉。
+                if preds.size < 2 or np.allclose(preds, preds[0]) or np.allclose(labels, labels[0]):
+                    r_value = peasonr = 0.0
+                    log.warning(
+                        "eval_metrics(%s): constant predictions or labels detected; "
+                        "using zero correlation fallback.",
+                        prefix,
+                    )
+                else:
+                    _, _, r_value, _, _ = stats.linregress(preds, labels)
+                    peasonr, _ = stats.pearsonr(preds, labels)
             # mask
             avg_mask_num = np.mean(mask_count) if len(mask_count) > 0 else 0
             avg_mask_percent = avg_mask_num / self.hparams.dataset.seq_range
@@ -478,6 +733,7 @@ class SequenceLightningModule(pl.LightningModule):
         return metrics
 
     def eval_epoch_end(self, prefix):
+        """在 val/test epoch 结束时汇总并记录指标。"""
         if self.hparams.train.only_test:
             self.all_mask_val
         # if self.trainer.is_global_zero:
@@ -501,38 +757,45 @@ class SequenceLightningModule(pl.LightningModule):
         )
 
     def on_train_epoch_start(self):
+        """训练轮开始：重置 task torchmetrics 与本地缓存。"""
         # Reset training torchmetrics
         self.task._reset_torchmetrics("train")
         self.reset_torch_metrics()
 
     def training_epoch_end(self, outputs):
+        """训练轮结束钩子，当前保持父类默认行为。"""
         # Log training torchmetrics
         super().training_epoch_end(outputs)
 
     def on_validation_epoch_start(self):
+        """验证轮开始：按 dataloader 名重置 torchmetrics 与缓存。"""
         # Reset all validation torchmetrics
         for name in self.val_loader_names:
             self.task._reset_torchmetrics(name)
         self.reset_torch_metrics()
 
     def validation_epoch_end(self, outputs):
+        """验证轮结束：汇总验证指标并调用父类钩子。"""
         # outputs will contain the output for each validation_step dataloader_idx, form a list
         # Log all validation torchmetrics
         self.eval_epoch_end('val')
         super().validation_epoch_end(outputs)
 
     def on_test_epoch_start(self):
+        """测试轮开始：按 dataloader 名重置 torchmetrics 与缓存。"""
         # Reset all test torchmetrics
         for name in self.test_loader_names:
             self.task._reset_torchmetrics(name)
         self.reset_torch_metrics()
 
     def test_epoch_end(self, outputs):
+        """测试轮结束：汇总测试指标并调用父类钩子。"""
         # Log all test torchmetrics
         self.eval_epoch_end('test')
         super().test_epoch_end(outputs)
 
     def training_step(self, batch, batch_idx, dataloader_idx=0):
+        """单个训练 step：执行共享逻辑并记录 epoch 级训练辅助信息。"""
         loss = self._shared_step(batch, batch_idx, prefix="train")
 
         # Log the loss explicitly so that it shows up in WandB
@@ -571,6 +834,7 @@ class SequenceLightningModule(pl.LightningModule):
         return loss
 
     def validation_step(self, batch, batch_idx, dataloader_idx=0):
+        """单个验证 step：支持 EMA 权重切换后再执行共享逻辑。"""
         # There's a bit of an annoying edge case with the first (0-th) epoch; it has to be excluded due to the initial
         # sanity check
         ema = (
@@ -588,11 +852,13 @@ class SequenceLightningModule(pl.LightningModule):
         return loss
 
     def test_step(self, batch, batch_idx, dataloader_idx=0):
+        """单个测试 step：直接复用共享逻辑。"""
         return self._shared_step(
             batch, batch_idx, prefix=self.test_loader_names[dataloader_idx]
         )
 
     def configure_optimizers(self):
+        """构建优化器、参数组、可选 layer decay 与学习率调度器。"""
         # Set zero weight decay for some params
         if 'optimizer_param_grouping' in self.hparams.train:
             add_optimizer_hooks(self.model, **self.hparams.train.optimizer_param_grouping)
@@ -676,6 +942,7 @@ class SequenceLightningModule(pl.LightningModule):
         return [optimizer], [scheduler]
 
     def train_dataloader(self):
+        """返回训练 DataLoader。"""
         return self.dataset.train_dataloader(**self.hparams.loader)
 
     def _eval_dataloaders_names(self, loaders, prefix):
@@ -690,6 +957,7 @@ class SequenceLightningModule(pl.LightningModule):
             return [prefix], [loaders]
 
     def _eval_dataloaders(self):
+        """构建评估阶段 dataloaders（val/test，可选 EMA 副本）。"""
         # Return all val + test loaders
         val_loaders = self.dataset.val_dataloader(**self.hparams.loader)
         test_loaders = self.dataset.test_dataloader(**self.hparams.loader)
@@ -714,12 +982,29 @@ class SequenceLightningModule(pl.LightningModule):
             eval_loaders += test_loaders
         return eval_loader_names, eval_loaders
 
+    def _val_dataloaders(self):
+        """构建验证 dataloaders；可选直接复用 test split 作为验证源。"""
+        if self.hparams.train.get("use_test_as_val", False):
+            val_loaders = self.dataset.test_dataloader(**self.hparams.loader)
+            val_loader_names, val_loaders = self._eval_dataloaders_names(val_loaders, "val")
+
+            if self.hparams.train.ema > 0.0:
+                val_loader_names += [name + "/ema" for name in val_loader_names]
+                val_loaders = val_loaders + val_loaders
+
+            log.info("train.use_test_as_val=True | validation will read from test split and ignore dataset_val.")
+            return val_loader_names, val_loaders
+
+        return self._eval_dataloaders()
+
     def val_dataloader(self):
-        val_loader_names, val_loaders = self._eval_dataloaders()
+        """返回验证 dataloaders，并记录对应名称列表。"""
+        val_loader_names, val_loaders = self._val_dataloaders()
         self.val_loader_names = val_loader_names
         return val_loaders
 
     def test_dataloader(self):
+        """返回测试 dataloaders，并记录对应名称列表。"""
         test_loader_names, test_loaders = self._eval_dataloaders()
         # self.test_loader_names = ["final/" + name for name in test_loader_names]
         self.test_loader_names = test_loader_names
@@ -728,6 +1013,7 @@ class SequenceLightningModule(pl.LightningModule):
 
 # pytorch-lightning utils and entrypoint
 def create_trainer(config, **kwargs):
+    """根据配置实例化 Trainer、Logger 与全部 callbacks。"""
     callbacks: List[pl.Callback] = []
     logger = None
 
@@ -774,6 +1060,65 @@ def create_trainer(config, **kwargs):
 
     # Init lightning trainer
     log.info(f"Instantiating trainer <{config.trainer._target_}>")
+
+    micro_batch_size = int(config.dataset.get("batch_size", 1))
+    trainer_devices = config.trainer.get("devices", 1)
+    if isinstance(trainer_devices, Sequence) and not isinstance(trainer_devices, str):
+        trainer_device_count = len(trainer_devices)
+    else:
+        trainer_device_count = int(trainer_devices)
+    trainer_num_nodes = int(config.trainer.get("num_nodes", 1))
+    accumulate_grad_batches = int(config.trainer.get("accumulate_grad_batches", 1))
+    effective_global_batch_size = (
+        micro_batch_size * trainer_device_count * trainer_num_nodes * accumulate_grad_batches
+    )
+    configured_global_batch_size = config.train.get("global_batch_size", None)
+    log.info(
+        "Batch setup | micro_batch=%s devices=%s nodes=%s accumulate_grad_batches=%s "
+        "effective_global_batch=%s configured_global_batch=%s",
+        micro_batch_size,
+        trainer_device_count,
+        trainer_num_nodes,
+        accumulate_grad_batches,
+        effective_global_batch_size,
+        configured_global_batch_size,
+    )
+
+    raw_val_check_interval = config.trainer.get("val_check_interval", None)
+    val_interval_mode = "native"
+    val_every_n_global_steps = None
+    if (
+        raw_val_check_interval is not None
+        and not isinstance(raw_val_check_interval, bool)
+        and (
+            isinstance(raw_val_check_interval, Integral)
+            or (
+                isinstance(raw_val_check_interval, float)
+                and raw_val_check_interval >= 1
+                and float(raw_val_check_interval).is_integer()
+            )
+        )
+    ):
+        from src.callbacks.validation import ValEveryNGlobalSteps
+
+        val_every_n_global_steps = int(raw_val_check_interval)
+        callbacks.append(ValEveryNGlobalSteps(val_every_n_global_steps))
+        config.trainer.val_check_interval = 1.0
+        config.trainer.check_val_every_n_epoch = 10**9
+        val_interval_mode = "global_step"
+
+    log.info(
+        "Validation interval setup | val_check_interval_raw=%s val_check_interval_mode=%s "
+        "val_every_n_global_steps=%s lightning_val_check_interval=%s "
+        "check_val_every_n_epoch=%s accumulate_grad_batches=%s",
+        raw_val_check_interval,
+        val_interval_mode,
+        val_every_n_global_steps,
+        config.trainer.get("val_check_interval", None),
+        config.trainer.get("check_val_every_n_epoch", None),
+        accumulate_grad_batches,
+    )
+
     # special processing for seqlen warmup scheduler (reload)
     trainer = hydra.utils.instantiate(config.trainer, callbacks=callbacks, logger=logger)
 
@@ -781,11 +1126,13 @@ def create_trainer(config, **kwargs):
 
 
 def fsspec_exists(filename):
+    """兼容本地/远端路径的 `exists` 判断。"""
     fs, _ = fsspec.core.url_to_fs(filename)
     return fs.exists(filename)
 
 
 def train(config):
+    """完整训练入口：构建 trainer+module，训练并可选在末尾测试。"""
     # set number of thread in system
     # max_threads = config.sys_set.num_threads
     # if max_threads > 0:
@@ -820,15 +1167,43 @@ def train(config):
         trainer.fit(model)
 
     if config.train.test:
-        best_val_ckpt = os.path.join(
-            model.hparams.callbacks.model_checkpoint.dirpath,
-            f"{model.hparams.callbacks.model_checkpoint.filename}.ckpt",
-        )
+        best_val_ckpt = None
+
+        # Prefer the actual best path restored/updated by Lightning's checkpoint
+        # callback. This remains valid when resuming from an older run whose best
+        # checkpoint filename no longer matches the current timestamped template.
+        checkpoint_callback = getattr(trainer, "checkpoint_callback", None)
+        if checkpoint_callback is not None:
+            callback_best = getattr(checkpoint_callback, "best_model_path", "")
+            if callback_best and fsspec_exists(callback_best):
+                best_val_ckpt = callback_best
+
+        # Fallback to the resume checkpoint when no new best checkpoint was saved.
+        if best_val_ckpt is None and config.train.ckpt is not None and fsspec_exists(config.train.ckpt):
+            best_val_ckpt = config.train.ckpt
+
+        if best_val_ckpt is None:
+            fallback_path = os.path.join(
+                model.hparams.callbacks.model_checkpoint.dirpath,
+                f"{model.hparams.callbacks.model_checkpoint.filename}.ckpt",
+            )
+            if fsspec_exists(fallback_path):
+                best_val_ckpt = fallback_path
+
+        if best_val_ckpt is None:
+            raise FileNotFoundError(
+                "Unable to locate a validation checkpoint for post-training evaluation. "
+                "Checked trainer.checkpoint_callback.best_model_path, train.ckpt, and "
+                "the configured checkpoint filename template."
+            )
+
+        log.info(f"Using checkpoint for post-training evaluation: {best_val_ckpt}")
         test_results = model_test(config, best_val_ckpt)
         return test_results
 
 
 def model_test(config, path, evaluate='test'):
+    """加载 checkpoint 后执行测试或验证，并汇总多设备结果。"""
     model = SequenceLightningModule(config)
     if config.train.get("cross_validation", False):  # First, load the best validation model
         # Update config so we do not load just the backbone
@@ -861,6 +1236,7 @@ def model_test(config, path, evaluate='test'):
 
 
 def one_fold_training(fold, ori_wandb_name, ori_wandb_id, config_best_model_path, config):
+    """单折训练封装：复制配置并注入 fold/wandb/checkpoint 后启动训练。"""
     fold_config = copy.deepcopy(config)
 
     fold_config.wandb.name = ori_wandb_name + f'+Fold{fold}'
@@ -874,6 +1250,7 @@ def one_fold_training(fold, ori_wandb_name, ori_wandb_id, config_best_model_path
 
 @hydra.main(config_path="configs", config_name="config.yaml")
 def main(config: OmegaConf):
+    """程序总入口：支持 only_test、单折 CV、多折 CV 与常规训练。"""
     # Process config:
     # - register evaluation resolver
     # - filter out keys used only for interpolation

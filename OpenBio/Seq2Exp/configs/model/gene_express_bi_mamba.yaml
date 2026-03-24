@@ -1,54 +1,65 @@
-# Use open-source version of Mamba
-_name_: GeneExpBiMamba
+# 使用开源版本的 Bi-Mamba / Caduceus 表达预测模型
+_name_: GeneExpBiMamba  # 对应 registry.model 里的模型键
+
 config:
+  # 由 Hydra 先实例化成 CaduceusConfig，再传入 GeneExpBiMamba
   _target_: caduceus.configuration_caduceus.CaduceusConfig
-  # From original MambaConfig
-  d_model: 128  # 128, 256
-  n_layer: 8
-  interact: concat
-  center_len: 2000
-  use_bio_mask: False
-  pretrained_model: ${dataset.pretrained_model}
-  pretrained_model_name: ${dataset.pretrained_model_name}
-  pretrained_freeze: False
-  down_n_layer: 2
 
-  base_size: 4
-  signal_size: 3
-  rna_feat_dim: 9
-  useRNAFeat: True
-  vocab_size: 12
+  # ===== 主干规模 =====
+  d_model: 128  # 隐藏维度 D，常用 128 或 256
+  n_layer: 8  # 主干层数
+  down_n_layer: 2  # 下游额外层数（部分路径会用到）
+
+  # ===== 输入交互与裁剪 =====
+  interact: concat  # 序列与信号融合方式：concat / no_signal
+  center_len: 2000  # 池化前仅保留中心窗口长度
+  use_bio_mask: False  # 是否启用生物先验 mask
+
+  # ===== 预训练模型加载 =====
+  pretrained_model: ${dataset.pretrained_model}  # 是否从预训练模型初始化
+  pretrained_model_name: ${dataset.pretrained_model_name}  # 预训练模型名或路径
+  pretrained_freeze: False  # 加载后是否冻结预训练参数
+
+  # ===== 输入通道/特征维度 =====
+  base_size: 4  # 序列输入通道数（如 DNA one-hot 通常为 4）
+  signal_size: 3  # 逐位置信号通道数（如 ATAC/Histone）
+  rna_feat_dim: 9  # 样本级 RNA 特征维度
+  useRNAFeat: True  # 是否在头部拼接 RNA 特征
+  vocab_size: 12  # 词表大小（给底层模块用）
+
+  # ===== SSM（Mamba）核心超参数 =====
   ssm_cfg:
-    d_state: 16
-    d_conv: 4
-    expand: 2
-    dt_rank: "auto"
-    dt_min: 0.001
-    dt_max: 0.1
-    dt_init: "random"
-    dt_scale: 1.0
-    dt_init_floor: 1e-4
-    conv_bias: true
-    bias: false
-    use_fast_path: true
-  rms_norm: true
-  fused_add_norm: true
-  residual_in_fp32: false
-  pad_vocab_size_multiple: 8
-  # Not in original MambaConfig, but default arg in create_block in mamba_ssm repo; used in layer norm
-  norm_epsilon: 1e-5
+    d_state: 16  # 状态空间维度
+    d_conv: 4  # 短卷积核大小
+    expand: 2  # 通道扩展倍率
+    dt_rank: "auto"  # delta 投影秩，auto 为自动推断
+    dt_min: 0.001  # delta 初始化下界
+    dt_max: 0.1  # delta 初始化上界
+    dt_init: "random"  # delta 初始化策略
+    dt_scale: 1.0  # delta 缩放系数
+    dt_init_floor: 1e-4  # delta 初始化最小地板值
+    conv_bias: true  # 卷积层是否使用偏置
+    bias: false  # 线性层是否使用偏置
+    use_fast_path: true  # 是否启用 fused/triton 快路径（更快但环境依赖更强）
 
-  # Used in init_weights
+  # ===== 归一化与数值稳定 =====
+  rms_norm: true  # 使用 RMSNorm（否则通常是 LayerNorm）
+  fused_add_norm: true  # 使用 fused add+norm 内核
+  residual_in_fp32: false  # 残差是否在 fp32 中累积
+  pad_vocab_size_multiple: 8  # 词表按该倍数对齐
+  norm_epsilon: 1e-5  # 归一化层 epsilon（mamba_ssm create_block 默认也会用到）
+
+  # ===== 权重初始化 =====
   initializer_cfg:
-    initializer_range: 0.02
-    rescale_prenorm_residual: true
-    n_residuals_per_layer: 1
+    initializer_range: 0.02  # 初始化标准差
+    rescale_prenorm_residual: true  # 是否按 pre-norm 结构重缩放残差支路
+    n_residuals_per_layer: 1  # 每层残差分支数量（用于初始化缩放）
 
-  # Caduceus-specific params
-  bidirectional: true
-  bidirectional_strategy: "add"
-  bidirectional_weight_tie: true
-  rcps: false
+  # ===== Caduceus 特有参数 =====
+  bidirectional: true  # 是否双向建模
+  bidirectional_strategy: "add"  # 双向分支融合方式
+  bidirectional_weight_tie: true  # 双向分支是否共享权重
+  rcps: false  # 是否启用反向互补参数共享
 
-  # Used for RCPSEmbedding / RCPSLMHead (will be filled in during model instantiation using info from tokenizer)
+  # RCPS 相关映射（实例化阶段会按 tokenizer 信息自动填充）
   complement_map: null

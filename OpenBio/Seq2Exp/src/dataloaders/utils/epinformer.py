@@ -1,3 +1,12 @@
+"""
+EPInformer 相关的数据预处理工具。
+
+这份文件主要做三类事情：
+1. 从 FASTA 中抽 promoter / enhancer 序列；
+2. 把 enhancer-gene 关系编码成固定形状数组；
+3. 构造 includelist / blacklist / HDF5 输入等预处理产物。
+"""
+
 import os.path
 import numpy as np
 import pandas as pd
@@ -13,11 +22,23 @@ from src.dataloaders.utils.dna import dna_str_to_one_hot
 
 
 class FastaStringExtractor:
+    """从 FASTA 中提取 DNA 字符串的轻量封装。"""
     def __init__(self, fasta_file):
+        """
+        输入:
+            fasta_file:
+                FASTA 文件路径。
+        """
         self.fasta = pyfaidx.Fasta(fasta_file)
         self._chromosome_sizes = {k: len(v) for k, v in self.fasta.items()}
 
     def extract(self, chrom, start, end, **kwargs) -> str:
+        """
+        提取指定区间的 DNA 字符串，并在越界时用 `N` 补齐。
+
+        输出:
+            长度为 `end-start` 的大写字符串。
+        """
         # Truncate interval if it extends beyond the chromosome lengths.
         chromosome_length = self._chromosome_sizes[chrom]
         start = max(start, 0)
@@ -36,14 +57,55 @@ class FastaStringExtractor:
         return pad_upstream + sequence + pad_downstream
 
     def close(self):
+        """关闭底层 FASTA 句柄。"""
         return self.fasta.close()
 
 
 def one_hot_encode(sequence):
+    """
+    把 DNA 字符串转成 `float32` one-hot。
+
+    输入:
+        sequence:
+            长度为 L 的字符串。
+
+    输出:
+        shape=(L, 4) 的 `numpy.ndarray[float32]`。
+    """
     return dna_str_to_one_hot(sequence).astype(np.float32)
 
 
 def encode_promoter_enhancer_links(gene_enhancer_df, fasta_path = './data/hg38.fa', max_n_enhancer = 60, max_distanceToTSS = 100_000, max_seq_len=2000, add_flanking=False):
+    """
+    把某个基因的 promoter-enhancer 关系编码成固定形状数组。
+
+    输入:
+        gene_enhancer_df:
+            某个基因对应的 enhancer-gene DataFrame。
+        fasta_path:
+            FASTA 文件路径。
+        max_n_enhancer:
+            最多保留的 enhancer 数量 N。
+        max_distanceToTSS:
+            允许的 enhancer 到 TSS 的最大距离。
+        max_seq_len:
+            promoter/enhancer 片段长度 L，常见为 2000。
+
+    输出:
+        pe_code:
+            shape=(N+1, L, 4)。
+            第 0 个片段是 promoter，后面是 enhancer one-hot 序列。
+        enhancer_activity:
+            shape=(N,)。
+        enhancer_distance:
+            shape=(N,)。
+        enhancer_contact:
+            shape=(N,)。
+        gene_name:
+            str。
+        gene_element_pair:
+            DataFrame，记录 gene 与所选 enhancer 的对应关系。
+    """
     fasta_extractor = FastaStringExtractor(fasta_path)
     gene_pe = gene_enhancer_df.sort_values(by='distance')
     row_0 = gene_pe.iloc[0]
@@ -103,6 +165,29 @@ def encode_promoter_enhancer_links(gene_enhancer_df, fasta_path = './data/hg38.f
 
 def prepare_input(gene_enhancer_table, gene_list, cell, num_features=3,
                   root_folder=""):
+    """
+    为一组基因批量构造 EPInformer 输入张量。
+
+    输入:
+        gene_enhancer_table:
+            enhancer-gene 关系表。
+        gene_list:
+            基因 ENSID 列表，长度记为 G。
+        cell:
+            细胞类型。
+        num_features:
+            每个 promoter/enhancer 节点额外特征维度。
+
+    输出:
+        PE_code_list:
+            shape=(G, 61, 2000, 4) 左右的数组。
+        PE_feat_list:
+            shape=(G, 61, C_feat)。
+        mRNA_promoter_list:
+            shape=(G, 9)。
+        PE_links_df:
+            DataFrame，记录所有 gene-element 对。
+    """
     # enhancer_gene_k562_100kb[enhancer_gene_k562_100kb['#chr'] == 'chrX']['TargetGene'].unique()
     mRNA_feauture = pd.read_csv(os.path.join(root_folder, 'promo_enhan_inter', 'mRNA_halflife_features.csv'), index_col='gene_id')
     if cell == 'K562':
@@ -162,7 +247,30 @@ def prepare_input(gene_enhancer_table, gene_list, cell, num_features=3,
 
 def gene_pro_enh_pos(gene_enhancer_table, ensid, max_n_enhancer=60, max_distanceToTSS=100_000, max_seq_len=2000):
     """
-    find the promoter and enhancer position information given a gene name
+    获取某个基因的 promoter/enhancer 位置信息以及对应 mask。
+
+    输入:
+        gene_enhancer_table:
+            enhancer-gene 关系表。
+        ensid:
+            基因 ENSID。
+        max_n_enhancer:
+            最多用于 pad/truncate 的 enhancer 数量。
+        max_distanceToTSS:
+            以 TSS 为中心的总窗口半径。
+        max_seq_len:
+            每个 promoter/enhancer 标准片段长度。
+
+    输出:
+        promo_tuple:
+            `(chrom, start, end)`。
+        (enh_pos, enh_pos_pad):
+            enhancer 原始位置和 pad/truncate 后的位置列表。
+        (mask_enh, mask_enh_pad):
+            shape=(2*max_distanceToTSS,) 的布尔数组。
+            分别表示原始 enhancer 覆盖 mask 和 pad 后覆盖 mask。
+        (enhancer_distance, enhancer_activity, enhancer_contact):
+            三个一维数组，长度等于原始筛选出的 enhancer 数量。
     """
     gene_df = gene_enhancer_table[gene_enhancer_table['ENSID'] == ensid]
     # extract enhancers
@@ -248,7 +356,21 @@ def gene_pro_enh_pos(gene_enhancer_table, ensid, max_n_enhancer=60, max_distance
 
 
 def subseq_to_genome(df_bed, chr_lengths):
-    """includelist & blacklist"""
+    """
+    把 BED 区间投影到整条染色体长度的布尔 mask 上。
+
+    输入:
+        df_bed:
+            含 `chrom/start/end` 列的 DataFrame。
+        chr_lengths:
+            染色体长度字典。
+
+    输出:
+        chromosome_masks:
+            字典。
+            `chromosome_masks[chrm].shape=(chr_len,)`，
+            每个位置是 bool，表示该碱基是否属于 BED 区间。
+    """
     # hg38 len
     chr_lengths = chr_lengths['hg38']
 
@@ -270,6 +392,15 @@ def subseq_to_genome(df_bed, chr_lengths):
 
 
 def narrow_to_bedgraph(narrow_path, out_path):
+    """
+    把 narrowPeak 文件转成简单 bedGraph。
+
+    输入:
+        narrow_path:
+            输入 peak 文件路径。
+        out_path:
+            输出 bedGraph 路径。
+    """
     with open(narrow_path, 'r') as infile, open(out_path, 'w') as outfile:
         writer = csv.writer(outfile, delimiter='\t')
         for line in tqdm(infile):
@@ -282,6 +413,20 @@ def narrow_to_bedgraph(narrow_path, out_path):
 
 
 def save_input_data(seq_one_hot, abc_feats, ensid_list, data_folder=""):
+    """
+    把 EPInformer 输入保存到 HDF5。
+
+    输入:
+        seq_one_hot:
+            shape 常见为 `(G, 61, 2000, 4)`。
+        abc_feats:
+            shape 常见为 `(G, 61, 3)`，
+            依次包含 distance / hic / activity。
+        ensid_list:
+            长度为 G 的基因 ID 列表。
+        data_folder:
+            保存目录。
+    """
     save_path = os.path.join(data_folder, "H1_promoter_enhancer_encoding.h5")
 
     with h5py.File(save_path, 'w') as h5_file:

@@ -1,7 +1,17 @@
 """
-This module provides the selene-based utilities for training and using
-Orca sequence models for multiscale genome interaction prediction. This
-module contains code from selene.
+Selene/Orca 风格的序列与组学采样工具。
+
+这个文件是 `dataloaders/utils` 里最底层也最复杂的模块之一，
+主要解决以下问题：
+1. 高效读取整条基因组序列并做 one-hot 编码；
+2. 从 cooler / bed 等文件中读取 2D 和 1D 组学特征；
+3. 随机采样序列窗口，并同步取出对应的 2D/1D 标签。
+
+如果你在排查：
+- 采样出来的序列 shape 不对；
+- 2D Hi-C 标签 shape 不对；
+- Selene 训练批次为什么会跨染色体；
+优先看这个文件。
 """
 
 import os
@@ -32,6 +42,16 @@ string_complement_map = {'A': 'T', 'C': 'G', 'G': 'C', 'T': 'A', 'a': 't', 'c': 
 
 
 def string_reverse_complement(seq):
+    """
+    计算 DNA 字符串的反向互补序列。
+
+    输入:
+        seq:
+            长度为 L 的字符串。
+
+    输出:
+        长度同样为 L 的字符串。
+    """
     rev_comp = ''
     for base in seq[::-1]:
         if base in string_complement_map:
@@ -44,46 +64,12 @@ def string_reverse_complement(seq):
 
 class MemmapGenome(Genome):
     """
-    Memmapped version of selene.sequence.Genome. Faster for sequence
-    retrieval by storing all precomputed one-hot encodings in a memmapped
-    file (~40G for human genome).
+    使用 `numpy.memmap` 缓存整条基因组 one-hot 编码的 Genome 封装。
 
-    The memmapfile can be an exisiting memmapped file or a path where you
-    want to create the memmapfile. If the specified memmapfile does not
-    exist, it will be created the first time you call any method of
-    MemmapGenome or if MemmapGenome is initialized with `init_unpickable=True`.
-    Therefore the first call will take some time for the
-    creation of memmapfile if it does not exist. Also,  if
-    memmapfile has not been created, be careful not to run multiple
-    instances of MemmapGenome in parallel (such as with Dataloader),
-    because as each process will try to create the file.
-
-    Parameters
-    ----------
-    input_path : str
-        Path to an indexed FASTA file, that is, a `*.fasta` file with
-        a corresponding `*.fai` file in the same directory. This file
-        should contain the target organism's genome sequence.
-    init_unpickleable : bool, optional
-        Default is False. If False, delay part of initialization code
-        to executed only when a relevant method is called. This enables
-        the object to be pickled after instantiation. `init_unpickleable` should
-        be `False` when used when multi-processing is needed e.g. DataLoader.
-    memmapfile : str or None, optional
-        Specify the numpy.memmap file for storing the encoding
-        of the genome. If memmapfile does not exist, it will be
-        created when the encoding is requested for the first time.
-
-    Attributes
-    ----------
-    genome : pyfaidx.Fasta
-        The FASTA file containing the genome sequence.
-    chrs : list(str)
-        The list of chromosome names.
-    len_chrs : dict
-        A dictionary mapping the names of each chromosome in the file to
-        the length of said chromosome.
-
+    核心作用：
+    - 第一次初始化时把所有染色体转成 one-hot；
+    - 后续按坐标读取时无需重复做字符串到编码的转换；
+    - 适合大规模窗口采样。
     """
 
     def __init__(
@@ -94,6 +80,19 @@ class MemmapGenome(Genome):
             init_unpicklable=False,
             memmapfile=None,
     ):
+        """
+        初始化基因组对象。
+
+        输入:
+            input_path:
+                FASTA 文件路径。
+            blacklist_regions:
+                blacklist 配置。
+            init_unpicklable:
+                是否立即初始化不可 pickle 的底层句柄。
+            memmapfile:
+                已存在或待创建的 memmap 文件路径。
+        """
         self.initialized = False
         super().__init__(
             input_path, blacklist_regions=blacklist_regions, bases_order=bases_order,
@@ -105,6 +104,12 @@ class MemmapGenome(Genome):
             self._unpicklable_init()
 
     def _unpicklable_init(self):
+        """
+        延迟初始化 FASTA、染色体长度与 memmap 编码。
+
+        输出:
+            无返回值。
+        """
         if not self.initialized:
             print("Initializing Genome")
             self.genome = pyfaidx.Fasta(self.input_path)
@@ -160,9 +165,13 @@ class MemmapGenome(Genome):
             self.initialized = True
 
     def init(func):
+        """
+        装饰器：在真正调用方法前确保底层资源已初始化。
+        """
         # delay initlization to allow  multiprocessing
         @wraps(func)
         def dfunc(self, *args, **kwargs):
+            """包装后的实际调用函数，先初始化资源，再执行原函数。"""
             self._unpicklable_init()
             return func(self, *args, **kwargs)
 
@@ -171,38 +180,21 @@ class MemmapGenome(Genome):
     @init
     def get_encoding_from_coords(self, chrom, start, end, strand="+", pad=False):
         """
-        Gets the one-hot encoding of the genomic sequence at the
-        queried coordinates.
+        按坐标读取 one-hot DNA 编码。
 
-        Parameters
-        ----------
-        chrom : str
-            The name of the chromosome or region, e.g. "chr1".
-        start : int
-            The 0-based start coordinate of the first position in the
-            sequence.
-        end : int
-            One past the 0-based last position in the sequence.
-        strand : {'+', '-', '.'}, optional
-            Default is '+'. The strand the sequence is located on. '.' is
-            treated as '+'.
-        pad : bool, optional
-            Default is `False`. Pad the output sequence with 'N' if `start`
-            and/or `end` are out of bounds to return a sequence of length
-            `end - start`.
+        输入:
+            chrom:
+                染色体名。
+            start, end:
+                0-based 左闭右开坐标，序列长度 `L=end-start`。
+            strand:
+                `'+'` 或 `'-'`。
+            pad:
+                若越界时是否补齐。
 
-
-        Returns
-        -------
-        numpy.ndarray, dtype=numpy.float32
-            The :math:`L \\times 4` encoding of the sequence, where
-            :math:`L = end - start`.
-
-        Raises
-        ------
-        AssertionError
-            If it cannot retrieve encoding that matches the length `L = end - start`
-            such as when end > chromosome length and pad=False
+        输出:
+            encoding:
+                shape=(L, 4) 的 `numpy.ndarray[float32]`。
         """
         if pad:
             # padding with 0.25 if coordinates extend beyond chr boundary
@@ -239,7 +231,10 @@ class MemmapGenome(Genome):
     @init
     def get_str_seq(self, chrom, start, end, strand='+'):
         """
-        extract the DNA string sequence
+        读取指定区间的 DNA 字符串。
+
+        输出:
+            长度为 `end-start` 的字符串。
         """
         seq = str(self.genome[chrom][start:end])
         if strand == '-':
@@ -248,42 +243,22 @@ class MemmapGenome(Genome):
 
     @init
     def get_encoding_from_coords_check_unk(self, chrom, start, end, strand="+", pad=False):
-        """Gets the one-hot encoding of the genomic sequence at the
-        queried coordinates and check whether the sequence contains
-        unknown base(s).
+        """
+        读取 one-hot 编码，并同时判断是否包含未知碱基。
 
-        Parameters
-        ----------
-        chrom : str
-            The name of the chromosome or region, e.g. "chr1".
-        start : int
-            The 0-based start coordinate of the first position in the
-            sequence.
-        end : int
-            One past the 0-based last position in the sequence.
-        strand : {'+', '-', '.'}, optional
-            Default is '+'. The strand the sequence is located on. '.' is
-            treated as '+'.
-        pad : bool, optional
-            Default is `False`. Pad the output sequence with 'N' if `start`
-            and/or `end` are out of bounds to return a sequence of length
-            `end - start`.
+        输入:
+            chrom, start, end:
+                查询区间，长度 `L=end-start`。
+            strand:
+                `'+'` 或 `'-'`。
+            pad:
+                是否在越界时补齐。
 
-        Returns
-        -------
-        tuple(numpy.ndarray, bool)
-            * `tuple[0]` is the :math:`L \\times 4` encoding of the sequence, where
-            :math:`L = end - start`.
-            `L` = 0 for the NumPy array returned.
-            * `tuple[1]` is the boolean value that indicates whether the
-            sequence contains any unknown base(s) specified in self.UNK_BASE
-
-
-        Raises
-        ------
-        AssertionError
-            If it cannot retrieve encoding that matches the length `L = end - start`
-            such as when end > chromosome length and pad=False
+        输出:
+            encoding:
+                shape=(L, 4) 的编码数组。
+            has_unk:
+                bool，表示是否包含未知碱基。
         """
         encoding = self.get_encoding_from_coords(chrom, start, end, strand=strand, pad=strand)
         return encoding, np.any(encoding[0, :] == 0.25)
@@ -291,8 +266,14 @@ class MemmapGenome(Genome):
 
 def _adaptive_coarsegrain(ar, countar, max_levels=12):
     """
-    Wrapper for cooltools adaptive coarse-graining to add support
-    for non-square input for interchromosomal predictions.
+    对 `cooltools.adaptive_coarsegrain` 的包装，支持非方阵输入。
+
+    输入:
+        ar, countar:
+            shape 相同的数组，常见为 `(M, N)`。
+
+    输出:
+        与 `ar` 同 shape 的 coarse-grained 数组。
     """
     assert np.all(ar.shape == countar.shape)
     if ar.shape[0] < 9 and ar.shape[1] < 9:
@@ -325,41 +306,24 @@ def _adaptive_coarsegrain(ar, countar, max_levels=12):
 
 class Genomic2DFeatures(Target):
     """
-    Stores one or multple datasets of Hi-C style 2D data in cooler format.
+    cooler 格式 2D 组学特征读取器。
 
-    Parameters
-    ----------
-    input_paths : list(str) or str
-        List of paths to the Cooler datasets or a path to a single
-        Cooler dataset. For mcool files,
-        the path should include the resolution. Please refer to
-        cooler.Cooler documentation for support of mcool files.
-    features : list(str) or str
-        The list of dataset names that should match the `input_path`.
-    shape : tuple(int, int)
-        The shape of the output array (# of bins by # of bins).
-    cg : bool, optional
-        If `yes`, adpative coarse-graining is applied to the output.
-
-    Attributes
-    ----------
-    data : list(cooler.Cooler)
-        The list of Cooler objects for the cooler files.
-    n_features : int
-        The number of cooler files.
-    feature_index_dict : dict
-        A dictionary mapping feature names (`str`) to indices (`int`),
-        where the index is the position of the feature in `features`.
-    shape : tuple(int, int)
-        The shape of the output array (# of bins by # of bins).
-    cg : bool
-        Whether adpative coarse-graining is applied to the output.
-
+    常见场景是读取 Hi-C / Micro-C 这样的二维接触矩阵。
     """
 
     def __init__(self, input_paths, features, shape, normmat=None, cg=False, shrinkage=False):
         """
-        Constructs a new `Genomic2DFeatures` object.
+        初始化 2D 特征读取器。
+
+        输入:
+            input_paths:
+                cooler/mcool 文件路径或路径列表。
+            features:
+                特征名列表。
+            shape:
+                目标输出形状，常见为 `(M, M)` 或 `(C, M, M)`。
+            cg:
+                是否做 adaptive coarse-graining。
         """
         if isinstance(input_paths, str) and isinstance(features, str):
             input_paths = [input_paths]
@@ -376,6 +340,20 @@ class Genomic2DFeatures(Target):
         self.normmat = normmat
 
     def get_feature_data(self, chrom, start, end, chrom2=None, start2=None, end2=None):
+        """
+        读取一个二维基因组区域对应的特征矩阵。
+
+        输入:
+            chrom, start, end:
+                第一个区间。
+            chrom2, start2, end2:
+                可选第二个区间；若省略则默认取同一区间。
+
+        输出:
+            out:
+                若只有一个特征，shape 常见为 `(M, N)`；
+                若有多个特征，shape 常见为 `(C, M, N)`。
+        """
         if not self._initialized:
             self.data = [cooler.Cooler(path) for path in self.input_paths]
             self._initialized = True
@@ -437,69 +415,27 @@ class Genomic2DFeatures(Target):
 
 class MultibinGenomicFeatures(Target):
     """
-    Multibin version of selene.targets.GenomicFeatures
-    Stores the dataset specifying features for genomic regions.
-    Accepts a `*.bed` file with the following columns,
-    in order:
-    ::
-        [chrom, start, end, strand, feature]
-    `start` and `end` is 0-based as in bed file format.
+    多 bin 的 1D 组学特征读取器。
 
-    Note that unlike selene_sdk.targets.GenomicFeatures which queries
-    the tabix data file out-of-core, MultibinGenomicFeatures requires
-    more memory as it loads the entire bed file in memory as a pyranges
-    table for higher query speed.
-
-    Parameters
-    ----------
-    input_path : str
-        Path to the bed file.
-    features : list(str)
-        The non-redundant list of genomic features names. The output array
-        will have the same feature order as specified in this list.
-    bin_size : int
-        The length of the bin(s) in which we check for features
-    step_size : int
-        The interval between two adjacent bins.
-    shape : tuple(int, int)
-        The shape of the output array (n_features by n_bins).
-    mode : str, optional
-        For `mode=='any'`, any overlap will get 1, and no overlap will get 0.
-        For `mode=='center', only overlap with the center basepair of each bin
-        will get 1, otherwise 0.
-        For `mode=='proportion'`, the proportion of overlap will be returned.
-
-    Attributes
-    ----------
-    data : pyranges.PyRanges
-        The data stored in PyRanges object.
-    n_features : int
-        The number of distinct features.
-    feature_index_dict : dict
-        A dictionary mapping feature names (`str`) to indices (`int`),
-        where the index is the position of the feature in `features`.
-    index_feature_dict : dict
-        A dictionary mapping indices (`int`) to feature names (`str`),
-        where the index is the position of the feature in the input
-        features.
-    bin_size : int
-        The length of the bin(s) in which we check for features
-    step_size : int
-        The interval between two adjacent bins.
-    shape : tuple(int, int)
-        The shape of the output array (n_features by n_bins).
-    mode : str
-        - For `mode=='any'`, any overlap will get assigned 1, and no overlap will
-        get assigned 0.
-        - For `mode=='center', only overlap with the center basepair of each bin
-        will get assigned 1, otherwise assigned 0.
-        - For `mode=='proportion'`, the proportion of overlap will be assigned.
-
+    它把 BED 特征投影到固定 bin 上，输出每个 bin 是否命中特定 feature，
+    或命中比例。
     """
 
     def __init__(self, input_path, features, bin_size, step_size, shape, mode="center"):
         """
-        Constructs a new `MultibinGenomicFeatures` object.
+        初始化 1D 特征读取器。
+
+        输入:
+            input_path:
+                BED 文件路径。
+            features:
+                特征名列表，长度记为 F。
+            bin_size, step_size:
+                每个 bin 的大小与步长。
+            shape:
+                输出形状，常见为 `(F, K)`。
+            mode:
+                `'center'` / `'any'` / `'proportion'`。
         """
         self.input_path = input_path
         self.n_features = len(features)
@@ -516,10 +452,12 @@ class MultibinGenomicFeatures(Target):
         self.mode = mode
 
     def init(func):
+        """装饰器：延迟加载 BED 数据到内存。"""
         # delay initlization to allow multiprocessing (not necessary here
         # but kept for consistency)
         @wraps(func)
         def dfunc(self, *args, **kwargs):
+            """包装后的实际调用函数，确保 BED 数据已加载。"""
             if not self.initialized:
                 self.data = pyranges.read_bed(self.input_path)
                 self.initialized = True
@@ -530,32 +468,16 @@ class MultibinGenomicFeatures(Target):
     @init
     def get_feature_data(self, chrom, start, end):
         """
-        For a genomic region specified, return a `number of features`
-        by `number of bins` array for overlap of each genomic bin and
-        each feature. How the overlap is quantified depends on the
-        `mode` attribute specified during initialization.
+        读取一个区间的多 bin 1D 特征。
 
-        For `mode=='any'`, any overlap will get assigned 1, and no overlap will
-        get assigned 0.
-        For `mode=='center', only overlap with the center basepair of each bin
-        will get assigned 1, otherwise assigned 0.
-        For `mode=='proportion'`, the proportion of overlap will be assigned.
+        输入:
+            chrom, start, end:
+                查询区间。
 
-        Parameters
-        ----------
-        chrom : str
-            The name of the region (e.g. '1', '2', ..., 'X', 'Y').
-        start : int
-            The 0-based first position in the region.
-        end : int
-            One past the 0-based last position in the region.
-
-        Returns
-        -------
-        numpy.ndarray
-            :math:`L \\times N` array, where :math:`L = ``number of bins`
-            and :math:`N =` `self.n_features`.
-
+        输出:
+            targets:
+                shape=(F, K) 的 `numpy.ndarray[float32]`。
+                F 是特征数，K 是 bin 数。
         """
 
         n_bins = int((end - start - self.bin_size) / self.step_size) + 1
@@ -611,148 +533,21 @@ class MultibinGenomicFeatures(Target):
 
 
 class RandomPositionsSamplerHiC(OnlineSampler):
-    """This sampler randomly selects a region in the genome and retrieves
-    sequence and relevant Hi-C and optionally multibin genomic
-    data from that region. This implementation is modified based on
-    selene_sdk.samplers.RandomPositionSampler.
+    """
+    随机采样序列窗口并同步读取 2D/1D 组学标签的采样器。
 
-    Parameters
-    ----------
-    reference_sequence : selene_sdk.sequences.Genome
-        A genome to retrieve sequence from.
-    target : Genomic2DFeatures
-        Genomic2DFeatures object that loads the cooler files.
-    features : list(str)
-        List of names that correspond to the cooler files.
-    target_1d : MultibinGenomicFeatures or None, optional
-        MultibinGenomicFeatures object that loads 1D genomic feature data.
-    background_cis_file : str or None, optional
-        Path to the numpy file that stores the distance-based
-        expected background balanced scores for cis-interactions. If
-        specified with background_trans_file, the sampler will
-        return corresponding background array that matches with
-        the 2D feature retrieved.
-    background_trans_file : str or None, optional
-        Path to the numpy file that stores the expected background
-        balanced scores for trans-interactions. See doc for
-        `background_cis_file` for more detail.
-    seed : int, optional
-        Default is 436. Sets the random seed for sampling.
-    validation_holdout : list(str), optional
-        Default is `['chr6', 'chr7']`. Holdout can be regional or
-        proportional. If regional, expects a list (e.g. `['chrX', 'chrY']`).
-        Regions must match those specified in the first column of the
-        tabix-indexed BED file. If proportional, specify a percentage
-        between (0.0, 1.0). Typically 0.10 or 0.20.
-    test_holdout : list(str), optional
-        Default is `['chr8', 'chr9']`. See documentation for
-        `validation_holdout` for additional information.
-    sequence_length : int, optional
-        Default is 1000000. Model is trained on sequences of size
-        `sequence_length` where genomic features are retreived
-        for the same regions as the sequences.
-    max_seg_length : int or None, optional
-        Default is None. If specified and cross_chromosome is True,
-        bound the maximum length of each sequence segment.
-    length_schedule : list(float, list(int, int)) or None, optional
-        Default is None. If specified and cross_chromosome is True,
-        decide the sequence segment length to sample according to the
-        length schedule (before trimming to fit in the sequence length).
-        The length schedule is in the format of `[p, [min_len, max_len]]`,
-        which means, with probability `p`, decide the length by randomly
-        sampling an integer between `min_len` and `max_len`, and retrieve
-        the maximal remaining length as default with probability `1-p`.
-    position_resolution : int, optional
-        Default is 1. Preprocess the sampled start position by
-        `start = start - start % position_resolution`. Useful for binned
-        data.
-    random_shift : int, optional
-        Default is 0. Shift the coordinates to retrieve
-        sequence by a random integer in the range of [-random_shift, random_shift).
-    random_strand : bool, optional
-        Default is True. If True, randomly select the strand of the
-        sequence, otherwise alway use the '+' strand.
-    cross_chromosome : bool, optional
-        Default is True. If True, allows sampling multiple segments of
-        sequences and the corresponding features. The default is sampling
-        the maximum length allowed by sequence_length, thus multiple segments
-        will only be sampled if `sequence_length` is larger than the minimum
-        chromosome length or when max_seg_length and length_schedule is specified
-        to limit the sequence segment length.
-    permute_segments : bool, optional
-        Default is False. If True, permute the order of segments when
-        multiple segments are sampled.
-    mode : {'train', 'validate', 'test'}
-        Default is `'train'`. The mode to run the sampler in.
+    典型用途：
+    - 训练 Orca / Selene 风格的多尺度序列模型；
+    - 一次随机采样一个长度为 `sequence_length` 的序列窗口；
+    - 同时取出对应的 2D 接触图标签、可选 1D 标签，以及可选背景矩阵。
 
-
-    Attributes
-    ----------
-    reference_sequence : selene_sdk.sequences.Genome
-        A genome to retrieve sequence from.
-    target : selene_sdk.targets.Target
-        The `selene_sdk.targets.Target` object holding the features that we
-        would like to predict.
-    target_1d : MultibinGenomicFeatures or None, optional
-        MultibinGenomicFeatures object that loads 1D genomic feature data.
-    background_cis : numpy.ndarray
-        One-dimensional numpy.ndarray that stores the distance-based
-        expected background balanced scores for cis-interactions.
-    background_trans : float
-        The expected background balanced score for trans-interactions.
-    bg : bool
-        Whether the sample will retrieve background arrays.
-    validation_holdout : list(str)
-        The samples to hold out for validating model performance. These
-        can be "regional" or "proportional". If regional, this is a list
-        of region names (e.g. `['chrX', 'chrY']`). These regions must
-        match those specified in the first column of the tabix-indexed
-        BED file. If proportional, this is the fraction of total samples
-        that will be held out.
-    test_holdout : list(str)
-        The samples to hold out for testing model performance. See the
-        documentation for `validation_holdout` for more details.
-    sequence_length : int
-        Model is trained on sequences of size
-        `sequence_length` where genomic features are retreived
-        for the same regions as the sequences.
-    max_seg_length : int or None
-        Default is None. If specified and cross_chromosome is True,
-        bound the maximum length of each sequence segment.
-    length_schedule : list(float, list(int, int)) or None
-        Default is None. If specified and cross_chromosome is True,
-        decide the sequence segment length to sample according to the
-        length schedule (before trimming to fit in the sequence length).
-        The length schedule is in the format of `[p, [min_len, max_len]]`,
-        which means, with probability `p`, decide the length by randomly
-        sampling an integer between `min_len` and `max_len`, and retrieve
-        the maximal remaining length as default with probability `1-p`.
-    position_resolution : int
-        Default is 1. Preprocess the sampled start position by
-        `start = start - start % position_resolution`. Useful for binned
-        data.
-    random_shift : int
-        Default is 0. Shift the coordinates to retrieve
-        sequence by a random integer in the range of [-random_shift, random_shift).
-    random_strand : bool
-        Default is True. If True, randomly select the strand of the
-        sequence, otherwise alway use the '+' strand.
-    cross_chromosome : bool
-        Default is True. If True, allows sampling multiple segments of
-        sequences and the corresponding features. The default is sampling
-        the maximum length allowed by sequence_length, thus multiple segments
-        will only be sampled if `sequence_length` is larger than the minimum
-        chromosome length or when max_seg_length and length_schedule is specified
-        to limit the sequence segment length.
-    permute_segments : bool
-        Default is False. If True, permute the order of segments when
-        multiple segments are sampled.
-    modes : list(str)
-        The list of modes that the sampler can be run in.
-    mode : str
-        The current mode that the sampler is running in. Must be one of
-        the modes listed in `modes`.
-
+    这个采样器支持：
+    - train / validate / test 染色体切分；
+    - 跨染色体拼接片段；
+    - 随机链方向；
+    - 随机位置偏移；
+    - 背景矩阵返回；
+    - 坐标模式与真实数据模式两种输出。
     """
 
     def __init__(
@@ -776,6 +571,25 @@ class RandomPositionsSamplerHiC(OnlineSampler):
             permute_segments=False,
             mode="train",
     ):
+        """
+        初始化随机采样器。
+
+        输入:
+            reference_sequence:
+                `MemmapGenome` 或兼容 Genome 对象。
+            target:
+                `Genomic2DFeatures`，用于读取 2D 标签。
+            target_1d:
+                可选 `MultibinGenomicFeatures`，用于读取 1D 标签。
+            sequence_length:
+                输出序列总长度 L。
+            mode:
+                `'train'` / `'validate'` / `'test'`。
+
+        含义:
+            该采样器的目标是一次随机抽取一个或多个片段，
+            并同时返回对应的 DNA、2D 标签、1D 标签和背景矩阵。
+        """
         super(RandomPositionsSamplerHiC, self).__init__(
             reference_sequence,
             target,
@@ -817,9 +631,11 @@ class RandomPositionsSamplerHiC(OnlineSampler):
             self.modes = ["train"]
 
     def init(func):
+        """装饰器：首次使用前初始化染色体分区和随机缓存。"""
         # delay initlization to allow  multiprocessing
         @wraps(func)
         def dfunc(self, *args, **kwargs):
+            """包装后的实际调用函数，确保采样缓存已准备好。"""
             if not self.initialized:
                 self._partition_genome_by_chromosome()
                 for mode in self.modes:
@@ -830,6 +646,13 @@ class RandomPositionsSamplerHiC(OnlineSampler):
         return dfunc
 
     def _partition_genome_by_chromosome(self):
+        """
+        按染色体把采样空间划分为 train / validate / test 三部分。
+
+        输出:
+            无直接返回值。
+            会更新 `self._sample_from_mode` 与 `self.sample_from_intervals`。
+        """
         for mode in self.modes:
             self._sample_from_mode[mode] = SampleIndices([], [])
         for index, (chrom, len_chrom) in enumerate(self.reference_sequence.get_chr_lens()):
@@ -851,6 +674,26 @@ class RandomPositionsSamplerHiC(OnlineSampler):
             )
 
     def _retrieve_multi(self, chroms, starts, ends, strands=None):
+        """
+        一次读取多个片段及其 2D/1D 标签。
+
+        输入:
+            chroms, starts, ends:
+                长度为 S 的列表，表示 S 个序列片段。
+            strands:
+                可选链方向列表。
+
+        输出:
+            取决于配置，常见为：
+            - `retrieved_seqs`:
+              长度为 S 的列表，每个元素 shape=(L_i, 4)
+            - `retrieved_targets`:
+              S x S 的二维列表，每个元素 shape=(M_i, M_j) 或 `(C, M_i, M_j)`
+            - `background_targets`:
+              与 `retrieved_targets` 同结构，可选
+            - `retrieved_1ds`:
+              长度为 S 的列表，每个元素 shape=(F, K_i)，可选
+        """
         retrieved_seqs = []
         if self.target_1d:
             retrieved_1ds = []
@@ -932,6 +775,12 @@ class RandomPositionsSamplerHiC(OnlineSampler):
                 return (retrieved_seqs, retrieved_targets)
 
     def _update_randcache(self, mode=None):
+        """
+        预生成一批随机采样的染色体索引缓存。
+
+        输出:
+            无直接返回值。
+        """
         if not mode:
             mode = self.mode
         self._randcache[mode]["cache_indices"] = np.random.choice(
@@ -945,38 +794,29 @@ class RandomPositionsSamplerHiC(OnlineSampler):
     @init
     def sample(self, batch_size=1, mode=None, coordinate_only=False):
         """
-        Randomly draws a mini-batch of examples and their corresponding
-        labels.
+        随机采样一个 mini-batch。
 
-        Parameters
-        ----------
-        batch_size : int, optional
-            Default is 1. The number of examples to include in the
-            mini-batch.
-        mode : str, optional
-            Default is None. The operating mode that the object should run in.
-            If None, will use the current mode `self.mode`.
-        coordinate_only : bool, optional
-            Default is False. If True, only return the coordinates.
+        输入:
+            batch_size:
+                int，batch 大小 B。
+            mode:
+                `'train'` / `'validate'` / `'test'`，默认为当前模式。
+            coordinate_only:
+                若为 True，只返回坐标而不读取真实数据。
 
-        Returns
-        -------
-        sequences, targets, ...: tuple(numpy.ndarray, numpy.ndarray, ...)
-            A tuple containing the numeric representation of the
-            sequence examples, their corresponding 2D targets, and optionally 1D targets
-            (if target_1d were specified) and background
-            matrices (if background_cis_file and background_trans_file were
-            specified). The shape of `sequences` will be
-            :math:`B \\times L \\times N`, where :math:`B` is
-            `batch_size`, :math:`L` is the sequence length, and
-            :math:`N` is the size of the sequence type's alphabet.
-            The shape of `targets` depends on target.shape. For example it
-            will be :math:`B \\times M \\times M`,
-            when :math:`M \\times M` is target.shape. The shape of 1D targets
-            is :math:`B \\times K \\times F`, where :math:`K = ``number of bins`
-            and :math:`F =` `self.n_features`. The shape of background matrices
-            are the same as `targets`.
+        输出:
+            若 `coordinate_only=True`：
+                `allcoords`，长度为 B 的列表，每项是 `[chroms, starts, ends, strands]`。
 
+            若正常取样：
+                sequences:
+                    shape=(B, L, 4)` 的数组。
+                targets:
+                    shape 常见为 `(B, M, M)` 或 `(B, C, M, M)`。
+                normmats:
+                    与 `targets` 同 shape，可选。
+                target_1ds:
+                    shape 常见为 `(B, F, K)` 或与 `self.target_1d.shape` 对应，可选。
         """
         mode = mode if mode else self.mode
         if not coordinate_only:

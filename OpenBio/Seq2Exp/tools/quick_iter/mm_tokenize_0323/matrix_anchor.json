@@ -1,0 +1,9 @@
+[
+  {
+    "case_name": "anchor_promoter_distal_budgeted",
+    "model_name": "PromoterDistalBudgetedAnchorModel",
+    "group": "anchor",
+    "overrides": []
+  }
+]
+

@@ -1,0 +1,53 @@
+# 多模态 DNA 原型模型通用配置。
+# 通过 `model._name_=` 切换具体类，例如：
+# model=genomic_multimodal_family
+# model._name_=GatedMultiKernelSpanModel
+defaults:
+  - /model@pre_token_backbone: gene_express_bi_mamba
+  - /model@post_token_backbone: gene_express_bi_mamba
+  - _self_
+
+_name_: GatedMultiKernelSpanModel
+
+seq_in_dim: 4
+epi_in_dim: 3
+d_model: 128
+
+span_sizes: [8, 16, 32, 64]
+stride_ratio: 0.5
+num_latent_tokens: 32
+
+cross_attention_layers: 1
+self_attention_layers: 1
+num_attention_heads: 4
+post_token_backbone_layers: 2
+post_token_num_heads: 4
+
+dropout: 0.1
+num_outputs: 1
+use_rna_feat: true
+rna_feat_dim: 9
+
+# 可选原型参数。
+kernel_sizes: [3, 5, 9]
+compression_scales: [16, 32]
+center_keep_len: 2000
+center_latent_tokens: 16
+distal_latent_tokens: 16
+center_span_sizes: [4, 8, 16, 32]
+scale_gate_hidden_dim: 128
+distal_keep_ratio: 0.25
+fine_span_sizes: [4, 8, 16]
+coarse_span_sizes: [32, 64]
+promoter_latent_tokens: 16
+promoter_span_sizes: [4, 8, 16]
+distal_span_sizes: [16, 32, 64]
+
+# 统一把默认骨架收回到 quick_iter 可承受的规模。
+pre_token_backbone:
+  config:
+    n_layer: 4
+
+post_token_backbone:
+  config:
+    n_layer: 2

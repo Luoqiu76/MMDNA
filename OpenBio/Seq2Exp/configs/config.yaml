@@ -2,75 +2,76 @@
 defaults:
   - _self_
   - experiment: ???
-  # - model: ???  # Model backbone
-  # - pipeline: ???  # Specifies collection of configs, equivalent to next 5 lines
-  # Pipelines should specify /loader, /dataset, /task, /encoder, /decoder (ideally in that order)
-  # # - loader: default # Dataloader (e.g. handles batches)
-  # # - dataset: cifar # Defines the data (x and y pairs)
-  # # - task: multiclass_classification # Defines loss and metrics
-  # # - encoder: null # Interface between data and model
-  # # - decoder: null # Interface between model and targets
+  # - model: ???  # 模型主干
+  # - pipeline: ???  # 指定一组配置集合，等价于下面 5 行
+  # pipeline 一般应按 /loader, /dataset, /task, /encoder, /decoder 的顺序指定
+  # # - loader: default # 数据加载器（如 batch 组织方式）
+  # # - dataset: cifar # 定义数据本身（x 和 y）
+  # # - task: multiclass_classification # 定义损失和评估指标
+  # # - encoder: null # 数据到模型输入的接口
+  # # - decoder: null # 模型输出到目标格式的接口
 
-# Additional arguments used to configure the training loop
-# Most of these set combinations of options in the PL trainer, add callbacks, or add features to the optimizer
+# 训练流程相关的附加参数
+# 这些参数大多用于：设置 PL Trainer、添加回调、或扩展优化器行为
 train:
   seed: 0
-  # These three options are used by callbacks (checkpoint, monitor) and scheduler
-  # Most of them are task dependent and are set by the pipeline
-  interval: ??? # Should be specified by scheduler. Also used by LR monitor
-  monitor: ??? # Should be specified by pipeline. Used by scheduler (plateau) and checkpointer
-  mode: ??? # Should be specified by pipeline. Used by scheduler (plateau) and checkpointer
-  ema: 0.0 # Moving average model for validation
-  test: True # Test after training
-  debug: False # Special settings to make debugging more convenient
-  ignore_warnings: False # Disable python warnings
+  # 这三个选项会被回调（checkpoint、monitor）和 scheduler 使用
+  # 大多数情况下与任务相关，通常由 pipeline 设置
+  interval: ??? # 应由 scheduler 指定，也会被 LR monitor 使用
+  monitor: ??? # 应由 pipeline 指定，供 scheduler(plateau) 与 checkpoint 使用
+  mode: ??? # 应由 pipeline 指定，供 scheduler(plateau) 与 checkpoint 使用
+  ema: 0.0 # 用于验证阶段的参数滑动平均
+  test: True # 训练结束后是否执行测试
+  debug: False # 调试友好设置开关
+  ignore_warnings: False # 是否关闭 Python warnings
 
   optimizer_param_grouping:
     bias_weight_decay: False
     normalization_weight_decay: False
 
-  # These control state passing between batches
+  # 控制 batch 之间的状态传递
   state:
-    mode: null # [ None | 'none' | 'reset' | 'bptt' | 'tbptt' ]
-    n_context: 0 # How many steps to use as memory context. Must be >= 0 or None (null), meaning infinite context
-    n_context_eval: ${.n_context} # Context at evaluation time
-  # Convenience keys to allow grouping runs
+    mode: null # 可选 [ None | 'none' | 'reset' | 'bptt' | 'tbptt' ]
+    n_context: 0 # 作为记忆上下文使用的步数，必须 >=0 或 null（null 表示无限上下文）
+    n_context_eval: ${.n_context} # 评估时使用的上下文步数
+  # 便于组织实验分组的快捷字段
 
   ckpt: None
-#  ckpt: checkpoints/last.ckpt # Resume training
+#  ckpt: checkpoints/last.ckpt # 从断点继续训练
 
-  disable_dataset: False # Disable dataset loading
+  disable_dataset: False # 禁用 dataset 加载
   validate_at_start: false
 
-  pretrained_model_path: null # Path to pretrained model
-  pretrained_model_strict_load: true # Whether to load the pretrained model even if the model is not compatible
-  pretrained_model_state_hook: # Hook called on the loaded model's state_dict
+  pretrained_model_path: null # 预训练模型路径
+  pretrained_model_strict_load: true # 是否严格加载预训练权重（不兼容也尝试加载）
+  pretrained_model_state_hook: # 加载 state_dict 前调用的 hook
     _name_: null
-  post_init_hook: # After initializing model, call method on model
+  post_init_hook: # 模型初始化后调用的方法
     _name_: null
 
-  layer_decay: # Used for ImageNet finetuning
+  layer_decay: # 分层学习率衰减（常用于微调）
     _name_: null
     decay: 0.7
   single_CV: 11
   num_fold_CV: 12
   only_test: False
-  evaluate: 'test'  # valid, test
+  evaluate: 'test'  # 可选 valid, test
   only_test_model_path: ''
+  use_test_as_val: true  # 若为 true，则训练期 validation 直接使用 test split，原 val split 不再参与验证
 
-# We primarily use wandb so this is moved to top level in the config for convenience
-# Set `~wandb` or `wandb=null` or `wandb.mode=disabled` to disable logging
-# If other loggers are added, it would make sense to put this one level lower under train/ or logger/
+# 这里主要使用 wandb，因此放在顶层便于管理
+# 可通过 `~wandb`、`wandb=null` 或 `wandb.mode=disabled` 关闭日志
+# 若后续加入其他 logger，更合理的做法是放到 train/ 或 logger/ 子层级
 wandb:
   project: dna
   group: "debug"
   job_type: training
-  mode: disabled # choices=['online', 'offline', 'disabled']
+  mode: disabled # 可选 ['online', 'offline', 'disabled']
   name: 'debug'
   save_dir: "."
-  id: ${.name}+${now:%Y-%m-%d_%H-%M-%S} # pass correct id to resume experiment!
-  # Below options should not need to be specified
-  # entity: ""  # set to name of your wandb team or just remove it
+  id: ${.name}+${now:%Y-%m-%d_%H-%M-%S} # 断点续训时需要传入正确 id
+  # 以下选项一般不需要手动指定
+  # entity: ""  # 设为 wandb 团队名，或直接删除
   # log_model: False
   # prefix: ""
   # job_type: "train"

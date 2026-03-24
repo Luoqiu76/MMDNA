@@ -1,5 +1,8 @@
-"""Dataset for sampling arbitrary intervals from the human genome.
+"""
+基础 hg38 序列数据集。
 
+这个文件负责从 BED 和 FASTA 中切出固定长度序列，
+再转成 token 序列，供自回归或 MLM 类任务使用。
 """
 
 import math
@@ -16,7 +19,7 @@ MAX_ALLOWED_LENGTH = 2 ** 20
 
 
 class FastaInterval:
-    """Retrieves sequences from a fasta file given a chromosome and start/end indices."""
+    """给定染色体区间，从 FASTA 中提取 DNA 字符串。"""
     def __init__(
             self,
             *,
@@ -24,6 +27,15 @@ class FastaInterval:
             return_seq_indices=False,
             rc_aug=False,
     ):
+        """
+        初始化 FASTA 区间提取器。
+
+        输入:
+            fasta_file:
+                FASTA 文件路径。
+            rc_aug:
+                是否允许随机做反向互补增强。
+        """
         fasta_file = Path(fasta_file)
         assert fasta_file.exists(), "Path to fasta file must exist!"
 
@@ -39,6 +51,12 @@ class FastaInterval:
 
     @staticmethod
     def _compute_interval(start, end, max_length, i_shift):
+        """
+        根据大窗口和子窗口偏移计算真实读取区间。
+
+        输出:
+            `(start, end)`，长度为 `max_length`。
+        """
         if max_length == MAX_ALLOWED_LENGTH:
             return start, end
         if max_length < MAX_ALLOWED_LENGTH:
@@ -57,7 +75,21 @@ class FastaInterval:
             return_augs=False,
     ):
         """
-        max_length passed from dataset, not from init
+        读取一个固定长度 DNA 字符串。
+
+        输入:
+            chr_name:
+                染色体名。
+            start, end:
+                原始大窗口坐标。
+            max_length:
+                输出序列长度 L。
+            i_shift:
+                子窗口编号。
+
+        输出:
+            seq:
+                长度为 L 的字符串。
         """
         chromosome = self.seqs[chr_name]
         chromosome_length = self.chr_lens[chr_name]
@@ -90,7 +122,13 @@ class FastaInterval:
 
 
 class HG38Dataset(torch.utils.data.Dataset):
-    """Loop through bed file, retrieve (chr, start, end), query fasta file for sequence."""
+    """
+    hg38 序列数据集。
+
+    单样本输出通常是 `(data, target)`：
+    - `data.shape=(L,)`
+    - `target.shape=(L,)`
+    """
 
     def __init__(
             self,
@@ -108,6 +146,19 @@ class HG38Dataset(torch.utils.data.Dataset):
             rc_aug=False,
             return_augs=False,
     ):
+        """
+        初始化数据集。
+
+        输入:
+            split:
+                `'train'` / `'valid'` / `'test'`。
+            max_length:
+                单条序列长度 L。
+            mlm:
+                是否构造 MLM 样本。
+            tokenizer_name:
+                常见为 `'char'` 或 `'bpe'`。
+        """
         self.mlm = mlm
         self.mlm_probability = mlm_probability
         if self.mlm and self.mlm_probability <= 0.0:
@@ -151,14 +202,27 @@ class HG38Dataset(torch.utils.data.Dataset):
 
     @staticmethod
     def replace_value(x, old_value, new_value):
-        """Helper for replacing values in a tensor."""
+        """把张量中的某个值替换为另一个值。"""
         return torch.where(x == old_value, new_value, x)
 
     def __len__(self):
+        """返回样本总数。"""
         return len(self.df) * self.shifts
 
     def __getitem__(self, idx):
-        """Returns a sequence of specified len"""
+        """
+        返回一个 token 化后的训练样本。
+
+        输入:
+            idx:
+                int，下标。
+
+        输出:
+            data:
+                shape=(L,) 的 `LongTensor`，模型输入。
+            target:
+                shape=(L,) 的 `LongTensor`，监督标签。
+        """
         # sample a random row from df
         row_idx, shift_idx = idx // self.shifts, idx % self.shifts
         row = self.df.iloc[row_idx]

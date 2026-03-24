@@ -1,3 +1,20 @@
+"""
+1D/2D 组学信号与图结构数据集。
+
+这个文件服务两类任务：
+1. `Dim2Dataset`
+   非图版样本，返回局部图、局部信号和对应 DNA 片段。
+2. `Dim2GraphDataset`
+   整图版样本，把所有染色体片段拼成一个大图，供图采样器使用。
+
+常见数据模态：
+- DNA 序列 token / one-hot
+- CAGE 信号
+- TSS 指示
+- Hi-C 图边
+- 表观组信号（H3K27ac / H3K4me3 / DNase）
+"""
+
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -25,6 +42,21 @@ logger = src.utils.train.get_logger(__name__)
 
 
 def save_one_hot_embed(genome='hg19', pred_region=200_0000, consider_region=600_0000):
+    """
+    预先把 BED 中所有 DNA 片段转成 one-hot 并保存到磁盘。
+
+    输入:
+        genome:
+            基因组版本。
+        pred_region, consider_region:
+            区间长度配置。
+
+    输出:
+        无返回值。
+        会写出:
+        - 每条染色体的 one-hot `.npz`
+        - 区间字符串到数组索引的 `.json`
+    """
     len_name = f'{pred_region}' if pred_region == consider_region else f'{pred_region}_{consider_region}'
     dict_file_path = f'{data_root_path}/data/{genome}_{len_name}_cnn_one_hot_map.json'
 
@@ -80,6 +112,23 @@ def write_bed_file(genome='hg19',
                    window_size=600_0000,
                    trans_len=200_0000,
                    chr_length_file=f'{data_root_path}/data/chr_length.json'):
+    """
+    根据染色体长度切分固定窗口 BED 文件。
+
+    输入:
+        genome:
+            基因组版本。
+        window_size:
+            每个窗口的总长度。
+        trans_len:
+            相邻窗口的步长。
+        chr_length_file:
+            染色体长度配置文件。
+
+    输出:
+        无返回值。
+        会把各染色体窗口写到 BED 文件中。
+    """
     with open(chr_length_file, 'r') as file:
         chr_lengths = json.load(file)
     chr_len = chr_lengths[genome]
@@ -96,6 +145,14 @@ def write_bed_file(genome='hg19',
 
 
 class Dim2GraphDataset:
+    """
+    染色体级整图数据集。
+
+    作用：
+    - 读取每条染色体所有 bin 的 DNA、信号和 Hi-C；
+    - 构造成一张大图 `merge_graph`；
+    - 再由 `NeighborLoader` 按节点采样子图 batch。
+    """
     def __init__(
             self,
             tokenizer,
@@ -117,6 +174,19 @@ class Dim2GraphDataset:
             disable_adj=False,
             keep_close=None,
     ):
+        """
+        初始化整图数据集配置。
+
+        输入:
+            tokenizer:
+                DNA tokenizer；若 `tokenizer_name='one_hot'` 则可为 `None`。
+            resolution:
+                每个图节点对应的基因组长度。
+            tokenizer_name:
+                `'char'` 或 `'one_hot'`。
+            disable_graph / disable_hic / disable_adj:
+                控制是否使用整图、Hi-C 边或相邻边。
+        """
         self.tokenizer = tokenizer
         self.resolution = resolution
         self.cell_type = cell_type
@@ -158,6 +228,19 @@ class Dim2GraphDataset:
         self.init_datasets()
 
     def init_datasets(self):
+        """
+        构造整张图 `merge_graph`。
+
+        输出:
+            无直接返回值。
+            最终生成的 `self.merge_graph` 通常包含:
+            - `x.shape=(N, L_seq)` 或 `(N, L_seq, 4)`
+            - `edge_index.shape=(2, E)`
+            - `edge_attr.shape=(E,)`
+            - `y.shape=(N,)`
+            - `tss.shape=(N,)`
+            - `dnase/h3k27ac/h3k4me3.shape=(N, resolution/100)`
+        """
         # initialize the one hot embedding / char tokenizer
         if self.tokenizer_name == 'one_hot':
             print(f"reading one-hot embedding, it may need some time")
@@ -326,6 +409,18 @@ class Dim2GraphDataset:
         )
 
     def tokenizer_str(self, chrm_str):
+        """
+        根据 `chr_start_end` 字符串读取对应 DNA 表示。
+
+        输入:
+            chrm_str:
+                形如 `"chr1_0_5000"` 的字符串。
+
+        输出:
+            token_dna:
+                若 `one_hot`，shape=(resolution, 4)；
+                若 `char`，shape=(resolution,)。
+        """
         chrm, start, end = chrm_str.split("_")
         if self.tokenizer_name == 'one_hot':
             cnn_idx = self.data_dict[f"{chrm}_{start}_{end}"]
@@ -340,6 +435,14 @@ class Dim2GraphDataset:
 
 
 class Dim2Dataset(torch.utils.data.Dataset):
+    """
+    非图版 2D 组学任务数据集。
+
+    单样本输出:
+    - `graph_data`: 一个局部图，通常只包含 `edge_index`
+    - `signals.shape=(L_pool, 2)`，表示 `[tss, target_CAGE]`
+    - `token_dna.shape=(L_seq,)` 或 `(L_seq, 4)`
+    """
     def __init__(
             self,
             tokenizer,
@@ -358,6 +461,19 @@ class Dim2Dataset(torch.utils.data.Dataset):
             tokenizer_name='char',
             disable_graph=False,
     ):
+        """
+        初始化局部窗口数据集。
+
+        输入:
+            consider_region:
+                DNA 输入总长度 `L_seq`。
+            pred_region:
+                监督目标窗口长度。
+            resolution:
+                图节点/信号的分辨率。
+            data_split:
+                `'train'` / `'valid'` / `'test'`。
+        """
         self.resolution = resolution
         self.consider_region = consider_region
         self.pred_region = pred_region
@@ -407,6 +523,17 @@ class Dim2Dataset(torch.utils.data.Dataset):
         self.init_datasets()
 
     def init_datasets(self):
+        """
+        读取所有需要的染色体窗口、CAGE、TSS 和 Hi-C 矩阵。
+
+        输出:
+            无直接返回值。
+            会在内存中构造:
+            - `self.df_samples`
+            - `self.chr_CAGE`
+            - `self.chr_adj`
+            - `self.chr_tss`
+        """
         # create & read the chr bed file
         all_dfs = []
         for each_chr in self.chr_list:
@@ -467,9 +594,28 @@ class Dim2Dataset(torch.utils.data.Dataset):
             self.chr_adj[each_chr] = sparse_matrix
 
     def __len__(self):
+        """返回窗口样本总数。"""
         return len(self.df_samples)
 
     def __getitem__(self, idx):
+        """
+        返回一个局部窗口样本。
+
+        输入:
+            idx:
+                int，下标。
+
+        输出:
+            graph_data:
+                `torch_geometric.data.Data`，包含局部图边。
+                其 `edge_index.shape=(2, E)`。
+            signals:
+                shape=(L_pool, 2) 的 `FloatTensor`，
+                第 0 通道是 TSS 指示，第 1 通道是目标 CAGE。
+            token_dna:
+                若 `char`，shape=(L_seq,)；
+                若 `one_hot`，shape=(L_seq, 4)。
+        """
         chr, start, end = self.df_samples.iloc[idx,:]
         start_pool, end_pool = start // self.resolution, end // self.resolution
         assert end_pool - start_pool == self.pooled_length

@@ -8,6 +8,7 @@ from sklearn.metrics import f1_score, roc_auc_score, matthews_corrcoef
 from torchmetrics.classification import MulticlassRecall, MulticlassPrecision
 
 from torchmetrics import Metric
+from src.tasks.mm_tokenize_0323.losses import mm_tokenize_0323_composite_loss
 
 
 class CorrectAggregatedMetric(Metric):
@@ -383,6 +384,7 @@ output_metric_fns = {
     "poisson_loss": poisson_loss,
     "smooth_l1_loss": smooth_l1_loss,
     "extract_rationale_loss": extract_rationale_loss,
+    "mm_tokenize_0323_composite_loss": mm_tokenize_0323_composite_loss,
 }
 
 loss_metric_fns = {
@@ -391,4 +393,3 @@ loss_metric_fns = {
     "ppl": ppl,
 }
 metric_fns = {**output_metric_fns, **loss_metric_fns}  # TODO py3.9
-

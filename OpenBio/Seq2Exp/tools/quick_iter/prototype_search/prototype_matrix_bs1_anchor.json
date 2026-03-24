@@ -1,0 +1,10 @@
+[
+  {
+    "case_name": "smix_finer_anchor_bs1",
+    "model_name": "ScaleMixtureAggregatorModel",
+    "group": "aggregation",
+    "overrides": [
+      "model.span_sizes=[4,8,16,32,64]"
+    ]
+  }
+]

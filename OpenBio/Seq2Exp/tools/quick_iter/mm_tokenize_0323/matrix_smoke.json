@@ -1,0 +1,19 @@
+[
+  {"case_name":"anchor_promoter_distal_budgeted","model_name":"PromoterDistalBudgetedAnchorModel","group":"anchor","overrides":[]},
+  {"case_name":"signal_conditioned_cosine_boundary_chunker","model_name":"SignalConditionedCosineBoundaryChunkerModel","group":"boundary","overrides":[]},
+  {"case_name":"multimodal_tome_soft_merger","model_name":"MultiModalToMeSoftMergerModel","group":"merge","overrides":[]},
+  {"case_name":"signal_gated_moe_boundary_router","model_name":"SignalGatedMoEBoundaryRouterModel","group":"boundary","overrides":[]},
+  {"case_name":"promoter_center_protected_differentiable_segmenter","model_name":"PromoterCenterProtectedDifferentiableSegmenterModel","group":"boundary","overrides":[]},
+  {"case_name":"peak_aware_adaptive_mask_segmentation","model_name":"PeakAwareAdaptiveMaskSegmentationModel","group":"aux","overrides":[]},
+  {"case_name":"cross_attn_signal_boundary_predictor","model_name":"CrossAttnSignalBoundaryPredictorModel","group":"boundary","overrides":[]},
+  {"case_name":"distal_pruning_soft_merger","model_name":"DistalPruningSoftMergerModel","group":"merge","overrides":[]},
+  {"case_name":"hierarchical_multi_res_signal_chunker","model_name":"HierarchicalMultiResSignalChunkerModel","group":"boundary","overrides":[]},
+  {"case_name":"variate_aware_signal_tokenizer","model_name":"VariateAwareSignalTokenizerModel","group":"boundary","overrides":[]},
+  {"case_name":"motif_conditioned_signal_merger","model_name":"MotifConditionedSignalMergerModel","group":"merge","overrides":[]},
+  {"case_name":"soft_segmentation_head_with_signal_reconstruction","model_name":"SoftSegmentationHeadWithSignalReconstructionModel","group":"aux","overrides":[]},
+  {"case_name":"budgeted_signal_token_allocator","model_name":"BudgetedSignalTokenAllocatorModel","group":"allocator","overrides":[]},
+  {"case_name":"gated_conv_boundary_net","model_name":"GatedConvBoundaryNetModel","group":"boundary","overrides":[]},
+  {"case_name":"mamba_boundary_predictor","model_name":"MambaBoundaryPredictorModel","group":"boundary","overrides":[]},
+  {"case_name":"end_to_end_joint_training_segmenter","model_name":"EndToEndJointTrainingSegmenterModel","group":"aux","overrides":[]}
+]
+

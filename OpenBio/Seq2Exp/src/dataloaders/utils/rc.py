@@ -1,5 +1,7 @@
-"""Utility functions for reverse complementing DNA sequences.
+"""
+DNA 反向互补工具。
 
+这个文件主要服务于序列增强与链方向处理。
 """
 
 from random import random
@@ -10,12 +12,31 @@ STRING_COMPLEMENT_MAP = {
 }
 
 def coin_flip(p=0.5):
-    """Flip a (potentially weighted) coin."""
+    """
+    按给定阈值做一次随机布尔采样。
+
+    输入:
+        p:
+            float。
+
+    输出:
+        bool。
+    """
     return random() > p
 
 
 def string_reverse_complement(seq):
-    """Reverse complement a DNA sequence."""
+    """
+    计算 DNA 字符串的反向互补序列。
+
+    输入:
+        seq:
+            长度为 L 的字符串。
+
+    输出:
+        rev_comp:
+            长度同样为 L 的字符串。
+    """
     rev_comp = ""
     for base in seq[::-1]:
         if base in STRING_COMPLEMENT_MAP:

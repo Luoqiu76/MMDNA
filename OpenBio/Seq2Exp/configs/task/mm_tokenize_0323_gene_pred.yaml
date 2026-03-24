@@ -1,0 +1,14 @@
+_name_: mm_tokenize_0323_gene_pred
+loss:
+  _name_: mm_tokenize_0323_composite_loss
+  signal_recon_weight: ${model.signal_recon_weight}
+  segmentation_weight: ${model.segmentation_weight}
+  merge_recon_weight: ${model.merge_recon_weight}
+  boundary_entropy_weight: ${model.boundary_entropy_weight}
+loss_val:
+  _name_: mm_tokenize_0323_composite_loss
+  signal_recon_weight: ${model.signal_recon_weight}
+  segmentation_weight: ${model.segmentation_weight}
+  merge_recon_weight: ${model.merge_recon_weight}
+  boundary_entropy_weight: ${model.boundary_entropy_weight}
+

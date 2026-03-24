@@ -1,3 +1,14 @@
+"""
+Hi-C 读取与预处理工具。
+
+这个文件负责把原始 Hi-C 联系数据转成模型可用的矩阵、DataFrame 或逐位点特征。
+常见流程包括：
+1. 找到对应染色体的 Hi-C 文件；
+2. 读成稀疏矩阵；
+3. 做归一化、窗口裁剪、NaN 填充、power-law 校正；
+4. 最终得到 promoter 周围的 Hi-C 特征。
+"""
+
 import numpy as np
 import scipy.sparse as ssp
 import pandas as pd
@@ -10,6 +21,17 @@ from tqdm import tqdm
 
 
 def get_hic_file(chromosome, hic_dir, allow_vc=True, hic_type="juicebox"):
+    """
+    根据染色体和目录找到 Hi-C 数据文件。
+
+    输出:
+        hic_file:
+            原始 Hi-C 文件路径。
+        hic_norm:
+            归一化文件路径；若 `bedpe` 模式则为 `None`。
+        is_vc:
+            bool 或 `None`，表示是否回退到 VC 归一化。
+    """
     if hic_type == "juicebox":
         hic_file = os.path.join(hic_dir, chromosome, chromosome + ".KRobserved.gz")
         hic_norm = os.path.join(hic_dir, chromosome, chromosome + ".KRnorm.gz")
@@ -34,6 +56,12 @@ def get_hic_file(chromosome, hic_dir, allow_vc=True, hic_type="juicebox"):
 
 
 def hic_exists(file):
+    """
+    判断 Hi-C 文件是否存在且非空。
+
+    输出:
+        bool。
+    """
     if not os.path.exists(file):
         return False
     elif file.endswith('gz'):
@@ -45,6 +73,14 @@ def hic_exists(file):
 
 def load_hic(hic_file, hic_norm_file, hic_is_vc, hic_type, hic_resolution, tss_hic_contribution, window, min_window,
              gamma, interpolate_nan=True, apply_diagonal_bin_correction=True):
+    """
+    加载并预处理 Hi-C 文件。
+
+    输出:
+        HiC:
+            - `juicebox` 模式下通常是 DataFrame，至少含 `bin1/bin2/hic_contact`
+            - `bedpe` 模式下是 bedpe DataFrame
+    """
     print("Loading HiC")
 
     if hic_type == 'juicebox':
@@ -69,6 +105,24 @@ def load_hic(hic_file, hic_norm_file, hic_is_vc, hic_type, hic_resolution, tss_h
 def process_hic(hic_mat, hic_norm_file, hic_is_vc, resolution, tss_hic_contribution, window, min_window=0,
                 hic_is_doubly_stochastic=False, apply_diagonal_bin_correction=True, interpolate_nan=True, gamma=None,
                 kr_cutoff=.25):
+    """
+    对 Hi-C 稀疏矩阵做标准化和窗口筛选。
+
+    输入:
+        hic_mat:
+            稀疏矩阵，shape=(N_bin, N_bin)。
+        resolution:
+            bin 分辨率。
+        window, min_window:
+            保留的相互作用距离范围。
+
+    输出:
+        hic_df:
+            DataFrame，至少含:
+            - `bin1`
+            - `bin2`
+            - `hic_contact`
+    """
     # Make doubly stochastic.
     # Juicer produces a matrix with constant row/column sums. But sum is not 1 and is variable across chromosomes
     t = time.time()
@@ -138,6 +192,12 @@ def process_hic(hic_mat, hic_norm_file, hic_is_vc, resolution, tss_hic_contribut
 
 
 def apply_kr_threshold(hic_mat, hic_norm_file, kr_cutoff):
+    """
+    根据 KR norm 阈值把低质量 bin 对应位置置为 NaN。
+
+    输出:
+        与输入同 shape 的稀疏矩阵。
+    """
     # Convert all entries in the hic matrix corresponding to low kr norm entries to NaN
     # Note that in scipy sparse matrix multiplication 0*nan = 0
     # So this doesn't convert 0's to nan only nonzero to nan
@@ -151,6 +211,12 @@ def apply_kr_threshold(hic_mat, hic_norm_file, kr_cutoff):
 
 
 def hic_to_sparse(filename, norm_file, resolution, hic_is_doubly_stochastic=False):
+    """
+    把文本 Hi-C 联系表转成 scipy 稀疏矩阵。
+
+    输出:
+        `scipy.sparse.csr_matrix`，shape=(N_bin, N_bin)。
+    """
     t = time.time()
     HiC = pd.read_table(filename, names=["bin1", "bin2", "hic_contact"],
                         header=None, engine='c', memory_map=True)
@@ -190,6 +256,18 @@ def hic_to_sparse(filename, norm_file, resolution, hic_is_doubly_stochastic=Fals
 
 
 def get_powerlaw_at_distance(distances, gamma, min_distance=5000, scale=None):
+    """
+    根据距离计算 power-law 期望接触强度。
+
+    输入:
+        distances:
+            标量或数组，单位通常是 bp。
+        gamma:
+            幂律指数。
+
+    输出:
+        与 `distances` 同 shape 的数组。
+    """
     assert (gamma > 0)
 
     # The powerlaw is computed for distances > 5kb. We don't know what the contact freq looks like at < 5kb.
@@ -217,6 +295,12 @@ def get_powerlaw_at_distance(distances, gamma, min_distance=5000, scale=None):
 
 
 def process_vc(hic):
+    """
+    对 VC 归一化的 Hi-C 矩阵进一步做行归一化。
+
+    输出:
+        与输入同 shape 的稀疏矩阵。
+    """
     # For a vc normalized matrix, need to make rows sum to 1.
     # Assume rows correspond to genes and cols to enhancers
 
@@ -231,6 +315,19 @@ def process_vc(hic):
 
 
 def process_hic_signals(cell_type, total_len=200_000, genome='hg38', root_path=''):
+    """
+    为每个染色体和每个 TSS 预计算局部 Hi-C 特征，并保存到 HDF5。
+
+    输入:
+        cell_type:
+            细胞类型。
+        total_len:
+            最终局部窗口长度 L。
+
+    输出:
+        无返回值。
+        会按染色体写出 `hic_feat_chr*.h5`。
+    """
     each_total_lens = total_len // 2
     with open(os.path.join(root_path, 'chr_length.json'), 'r') as file:
         chr_lengths = json.load(file)
@@ -308,6 +405,20 @@ def process_hic_signals(cell_type, total_len=200_000, genome='hg38', root_path='
 
 
 def make_pred_table(enh):
+    """
+    为 enhancer 表添加中点和距离等派生字段。
+
+    输入:
+        enh:
+            DataFrame。
+
+    输出:
+        DataFrame，至少新增:
+        - `enh_midpoint`
+        - `enh_idx`
+        - `Chromosome`
+        - `distance`
+    """
     enh['enh_midpoint'] = (enh['start'] + enh['end']) / 2
     enh['enh_idx'] = enh.index
     # genes['gene_idx'] = genes.index
@@ -325,6 +436,12 @@ def make_pred_table(enh):
 
 
 def annotate_predictions(pred, tss_slop=500):
+    """
+    标注某个候选区间是否覆盖 self-promoter。
+
+    输出:
+        新增 `isSelfPromoter` 列后的 DataFrame。
+    """
     #TO DO: Add is self genic
     pred['isSelfPromoter'] = np.logical_and.reduce((pred.start - tss_slop < pred.TargetGeneTSS,
                                                     pred.end + tss_slop > pred.TargetGeneTSS))
@@ -333,12 +450,21 @@ def annotate_predictions(pred, tss_slop=500):
 
 
 def add_powerlaw_to_predictions(pred):
+    """
+    给预测表添加 power-law 期望接触列。
+    """
     pred['powerlaw_contact'] = get_powerlaw_at_distance(pred['distance'].values, 0.87)
     pred['powerlaw_contact_reference'] = get_powerlaw_at_distance(pred['distance'].values, 0.87)
     return pred
 
 
 def qc_hic(pred, threshold = .01):
+    """
+    对 Hi-C 覆盖不足的基因对应行打 NaN。
+
+    输出:
+        处理后的 DataFrame。
+    """
     # Genes with insufficient hic coverage should get nan'd
 
     summ = pred.loc[pred['isSelfPromoter'],:].groupby(['TargetGeneTSS']).agg({'hic_contact' : 'sum'})
@@ -350,12 +476,21 @@ def qc_hic(pred, threshold = .01):
 
 
 def scale_hic_with_powerlaw(pred):
+    """
+    用参考 power-law 对 Hi-C 值做缩放。
+    """
     #Scale hic values to reference powerlaw
     pred['hic_contact_pl_scaled'] = pred['hic_contact'] * (pred['powerlaw_contact_reference'] / pred['powerlaw_contact'])
     return(pred)
 
 
 def add_hic_pseudocount(pred):
+    """
+    给缩放后的 Hi-C 接触值加伪计数。
+
+    输出:
+        新增 `hic_pseudocount` 与 `hic_contact_pl_scaled_adj` 列后的 DataFrame。
+    """
     # Add a pseudocount based on the powerlaw expected count at a given distance
     powerlaw_fit = get_powerlaw_at_distance(pred['distance'].values, 0.87)
     powerlaw_fit_at_ref = get_powerlaw_at_distance(1000000.0, 0.87)
@@ -368,6 +503,19 @@ def add_hic_pseudocount(pred):
 
 
 def hic_pre_processing(cell_type, folder):
+    """
+    从 `.hic` 原始文件导出逐染色体的联系 CSV。
+
+    输入:
+        cell_type:
+            细胞类型。
+        folder:
+            Hi-C 文件所在目录。
+
+    输出:
+        无返回值。
+        会写出 `hic_contacts_chr*.csv`。
+    """
     # read hic file
     if cell_type == 'K562':
         hic_file = os.path.join(folder, cell_type, '4DNFITUOMFUQ.hic')

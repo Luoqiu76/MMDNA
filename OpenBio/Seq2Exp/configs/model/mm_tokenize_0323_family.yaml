@@ -1,0 +1,53 @@
+defaults:
+  - /model@pre_token_backbone: gene_express_bi_mamba
+  - /model@post_token_backbone: gene_express_bi_mamba
+  - _self_
+
+_name_: PromoterDistalBudgetedAnchorModel
+
+seq_in_dim: 4
+epi_in_dim: 3
+d_model: 128
+
+span_sizes: [4, 8, 16, 32, 64]
+stride_ratio: 0.5
+
+promoter_latent_tokens: 16
+distal_latent_tokens: 16
+promoter_span_sizes: [4, 8, 16]
+distal_span_sizes: [16, 32, 64]
+center_keep_len: 2000
+
+cross_attention_layers: 1
+self_attention_layers: 1
+num_attention_heads: 4
+post_token_backbone_layers: 2
+post_token_num_heads: 4
+
+dropout: 0.1
+num_outputs: 1
+use_rna_feat: true
+rna_feat_dim: 9
+
+boundary_hidden_dim: 64
+boundary_downsample: 128
+merge_ratio: 0.5
+token_budget: 32
+merge_window: 2
+boundary_dilation: 8
+boundary_num_experts: 5
+aux_mask_quantile: 0.8
+
+signal_recon_weight: 0.10
+segmentation_weight: 0.10
+merge_recon_weight: 0.05
+boundary_entropy_weight: 0.01
+
+pre_token_backbone:
+  config:
+    n_layer: 4
+
+post_token_backbone:
+  config:
+    n_layer: 2
+
