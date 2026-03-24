@@ -1,0 +1,45 @@
+# Genomic span tokenizer（多尺度 span + latent aggregation）
+# 这里不新增 backbone 子文件，直接复用 configs/model 下已有模型配置文件。
+defaults:
+  - _self_
+  - /model@pre_token_backbone: gene_express_bi_mamba
+  - /model@post_token_backbone: gene_express_bi_mamba
+
+_name_: GenomicSpanTokenizer
+
+# ===== 输入/隐藏维度 =====
+seq_in_dim: 4
+epi_in_dim: 3
+d_model: 128
+
+# ===== 预 token backbone（fallback 参数）=====
+# 当 pre_token_backbone 未注入时使用下面两个参数。
+
+# ===== 多尺度重叠 span =====
+span_sizes: [8, 16, 32, 64]
+stride_ratio: 0.5
+
+# ===== latent token 聚合 =====
+num_latent_tokens: 16
+cross_attention_layers: 1
+self_attention_layers: 1
+num_attention_heads: 4
+
+# ===== post-token backbone（fallback 参数）=====
+# 支持 none | transformer | caduceus
+# 当 post_token_backbone 注入为字典配置时，会自动解析并覆盖以下两项。
+
+# ===== 预测头 =====
+dropout: 0.1
+num_outputs: 1
+use_rna_feat: true
+rna_feat_dim: 9
+
+# ===== 可选：分别覆盖 pre/post 的局部参数示例 =====
+# pre_token_backbone:
+#   config:
+#     n_layer: 4
+#
+# post_token_backbone:
+#   config:
+#     n_layer: 2
