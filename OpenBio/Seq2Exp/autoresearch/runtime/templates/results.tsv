@@ -1,0 +1,1 @@
+case_name	model_name	commit	run_name	run_dir	status	val_mse	test_mse	test_mae	test_pearson	training_seconds	total_seconds	peak_vram_gb	num_steps	stop_reason	notes	command
