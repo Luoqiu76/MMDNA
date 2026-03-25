@@ -74,9 +74,9 @@ ORG_NAME = "exp001"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "deadzone_signed_resgate_normtemp_pool_bimamba_20k_3kstep"
+CASE_NAME = "asym_signedscale_deadzone_resgate_normtemp_pool_bimamba_20k_3kstep"
 MODEL_CONFIG_NAME = "gene_express_bimamba_MI_RNP"
-EXPERIMENT_NOTES = "在 3000 step 预算下测试带可学习死区收缩的有界双向残差门控（deadzone signed gate）+残差LayerNorm温度缩放"
+EXPERIMENT_NOTES = "在 3000 step 预算下测试 deadzone signed gate 中正负残差分离全局幅度（asymmetric signed scales）+残差LayerNorm温度缩放"
 
 STEP_BUDGET = 3000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -513,7 +513,8 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
         self.residual_gate_norm = nn.LayerNorm(config.d_model)
         self.residual_delta_norm = nn.LayerNorm(config.d_model)
         self.residual_delta_logit = nn.Parameter(torch.tensor(0.0))
-        self.residual_gate_scale_logit = nn.Parameter(torch.tensor(-1.0))
+        self.residual_gate_pos_scale_logit = nn.Parameter(torch.tensor(-1.0))
+        self.residual_gate_neg_scale_logit = nn.Parameter(torch.tensor(-1.0))
         self.residual_gate_deadzone_logit = nn.Parameter(torch.tensor(0.0))
         nn.init.constant_(self.residual_pool_gate.bias, 0.0)
 
@@ -747,7 +748,9 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
         residual_gate_deadzone = 0.35 * torch.sigmoid(self.residual_gate_deadzone_logit)
         residual_gate = torch.sign(residual_gate_raw) * F.relu(torch.abs(residual_gate_raw) - residual_gate_deadzone)
         residual_gate = residual_gate / (1.0 - residual_gate_deadzone + 1e-6)
-        residual_gate_scale = 0.1 + 0.9 * torch.sigmoid(self.residual_gate_scale_logit)
+        residual_gate_pos_scale = 0.1 + 0.9 * torch.sigmoid(self.residual_gate_pos_scale_logit)
+        residual_gate_neg_scale = 0.1 + 0.9 * torch.sigmoid(self.residual_gate_neg_scale_logit)
+        residual_gate_scale = torch.where(residual_gate >= 0, residual_gate_pos_scale, residual_gate_neg_scale)
         residual_delta = self.residual_delta_norm(attn_pooled_hidden - base_pooled_hidden)
         residual_temperature = 0.5 + torch.sigmoid(self.residual_delta_logit)
         hidden_states = base_pooled_hidden + (residual_gate_scale * residual_gate) * (residual_temperature * residual_delta)
