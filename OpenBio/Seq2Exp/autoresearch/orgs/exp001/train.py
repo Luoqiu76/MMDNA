@@ -74,9 +74,9 @@ ORG_NAME = "exp001"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "signed_resgate_normtemp_pool_bimamba_20k_3kstep"
+CASE_NAME = "deadzone_signed_resgate_normtemp_pool_bimamba_20k_3kstep"
 MODEL_CONFIG_NAME = "gene_express_bimamba_MI_RNP"
-EXPERIMENT_NOTES = "在 3000 step 预算下测试残差注意力的有界双向门控（signed gate）+残差LayerNorm温度缩放"
+EXPERIMENT_NOTES = "在 3000 step 预算下测试带可学习死区收缩的有界双向残差门控（deadzone signed gate）+残差LayerNorm温度缩放"
 
 STEP_BUDGET = 3000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -514,6 +514,7 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
         self.residual_delta_norm = nn.LayerNorm(config.d_model)
         self.residual_delta_logit = nn.Parameter(torch.tensor(0.0))
         self.residual_gate_scale_logit = nn.Parameter(torch.tensor(-1.0))
+        self.residual_gate_deadzone_logit = nn.Parameter(torch.tensor(0.0))
         nn.init.constant_(self.residual_pool_gate.bias, 0.0)
 
         marginal_mean = torch.tensor([config.marginal_mean])
@@ -742,7 +743,10 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
         attn_weights = torch.softmax(attn_scores, dim=1).unsqueeze(-1)
         attn_pooled_hidden = torch.sum(hidden_states * attn_weights, dim=1)
         residual_gate_logits = self.residual_pool_gate(torch.cat([base_pooled_hidden, attn_pooled_hidden], dim=-1))
-        residual_gate = torch.tanh(self.residual_gate_norm(residual_gate_logits))
+        residual_gate_raw = torch.tanh(self.residual_gate_norm(residual_gate_logits))
+        residual_gate_deadzone = 0.35 * torch.sigmoid(self.residual_gate_deadzone_logit)
+        residual_gate = torch.sign(residual_gate_raw) * F.relu(torch.abs(residual_gate_raw) - residual_gate_deadzone)
+        residual_gate = residual_gate / (1.0 - residual_gate_deadzone + 1e-6)
         residual_gate_scale = 0.1 + 0.9 * torch.sigmoid(self.residual_gate_scale_logit)
         residual_delta = self.residual_delta_norm(attn_pooled_hidden - base_pooled_hidden)
         residual_temperature = 0.5 + torch.sigmoid(self.residual_delta_logit)
