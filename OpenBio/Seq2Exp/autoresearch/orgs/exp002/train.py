@@ -73,15 +73,17 @@ ORG_NAME = "exp002"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "anchor_best_20k"
-MODEL_CONFIG_NAME = "genomic_multimodal_family"
-EXPERIMENT_NOTES = "20k 序列长度下的当前最佳 anchor 时间预算基线"
+CASE_NAME = "anchor_best_200k"
+MODEL_CONFIG_NAME = "mm_tokenize_0323_family"
+EXPERIMENT_NOTES = "200k 序列长度下的当前最佳 anchor 时间预算基线"
 
 TIME_BUDGET_SECONDS = 300.0
 WARMUP_GLOBAL_STEPS = 10
 HARD_TIMEOUT_SECONDS = 600.0
-TRAIN_MAX_STEPS = 1_000_000_000
-TRAIN_VAL_CHECK_INTERVAL = 1_000_000_000
+TRAIN_MAX_STEPS = 200
+TRAIN_LIMIT_TRAIN_BATCHES = 200
+TRAIN_VAL_CHECK_INTERVAL = 10
+FIT_LIMIT_VAL_BATCHES = 0.1
 EVAL_LIMIT_VAL_BATCHES = 0.1
 EVAL_LIMIT_TEST_BATCHES = 0.1
 TREND_WINDOW_SIZE = 20
@@ -94,7 +96,7 @@ BASE_OVERRIDES = [
     "dataset.expr_type=CAGE",
     "dataset.cell_type=GM12878",
     "dataset.data_folder=/data1/ytshi/GeneExp",
-    "dataset.seq_range=20000",
+    "dataset.seq_range=200000",
     "dataset.batch_size=1",
     "dataset.batch_size_eval=1",
     "wandb.mode=offline",
@@ -104,6 +106,10 @@ BASE_OVERRIDES = [
 MODEL_OVERRIDES = [
     "task=mm_tokenize_0323_gene_pred",
     "model._name_=PromoterDistalBudgetedAnchorModel",
+    "model.signal_recon_weight=0.0",
+    "model.segmentation_weight=0.0",
+    "model.merge_recon_weight=0.0",
+    "model.boundary_entropy_weight=0.0",
     "model.pre_token_backbone.config.n_layer=4",
     "model.post_token_backbone.config.n_layer=2",
     "model.span_sizes=[4,8,16,32,64]",
@@ -228,8 +234,8 @@ def parse_args() -> argparse.Namespace:
 def build_experiment_overrides(*, run_name: str, run_dir: Path) -> List[str]:
     return [
         "train.test=False",
-        "callbacks.model_checkpoint.save_top_k=0",
-        "callbacks.model_checkpoint.save_last=False",
+        "callbacks.model_checkpoint.save_top_k=1",
+        "callbacks.model_checkpoint.save_last=True",
         "callbacks.model_checkpoint.filename=best",
         "callbacks.model_checkpoint_every_epoch.save_top_k=0",
         "callbacks.model_checkpoint_every_epoch.save_last=False",
@@ -239,9 +245,9 @@ def build_experiment_overrides(*, run_name: str, run_dir: Path) -> List[str]:
         f"hydra.run.dir={run_dir.as_posix()}",
         f"trainer.max_steps={TRAIN_MAX_STEPS}",
         "trainer.max_epochs=null",
-        "trainer.limit_train_batches=1.0",
+        f"trainer.limit_train_batches={TRAIN_LIMIT_TRAIN_BATCHES}",
         f"trainer.val_check_interval={TRAIN_VAL_CHECK_INTERVAL}",
-        "trainer.limit_val_batches=0.0",
+        f"trainer.limit_val_batches={FIT_LIMIT_VAL_BATCHES}",
         "+trainer.limit_test_batches=0.0",
         "trainer.num_sanity_val_steps=0",
         "+trainer.enable_progress_bar=False",
@@ -1446,6 +1452,24 @@ def run_training(config) -> Dict[str, Any]:
     else:
         trainer.fit(model)
 
+    best_val_ckpt = None
+    checkpoint_callback = getattr(trainer, "checkpoint_callback", None)
+    if checkpoint_callback is not None:
+        callback_best = getattr(checkpoint_callback, "best_model_path", "")
+        if callback_best and fsspec_exists(callback_best):
+            best_val_ckpt = callback_best
+
+    if best_val_ckpt is None and config.train.ckpt is not None and fsspec_exists(config.train.ckpt):
+        best_val_ckpt = config.train.ckpt
+
+    if best_val_ckpt is None:
+        fallback_path = os.path.join(
+            model.hparams.callbacks.model_checkpoint.dirpath,
+            f"{model.hparams.callbacks.model_checkpoint.filename}.ckpt",
+        )
+        if fsspec_exists(fallback_path):
+            best_val_ckpt = fallback_path
+
     eval_config = copy.deepcopy(config)
     eval_config.trainer.limit_val_batches = EVAL_LIMIT_VAL_BATCHES
     eval_config.trainer.limit_test_batches = EVAL_LIMIT_TEST_BATCHES
@@ -1453,13 +1477,19 @@ def run_training(config) -> Dict[str, Any]:
     if "strategy" in eval_config.get("trainer", {}):
         del eval_config["trainer"]["strategy"]
 
+    eval_model = OrgLightningModule(eval_config)
     eval_trainer = create_trainer(eval_config)
-    val_outputs = eval_trainer.validate(model)
-    test_outputs = eval_trainer.test(model)
+    if best_val_ckpt is not None:
+        val_outputs = eval_trainer.validate(eval_model, ckpt_path=best_val_ckpt)
+        test_outputs = eval_trainer.test(eval_model, ckpt_path=best_val_ckpt)
+    else:
+        val_outputs = eval_trainer.validate(eval_model)
+        test_outputs = eval_trainer.test(eval_model)
 
     summary = budget_callback.summary()
     summary["final_val"] = average_result_list(val_outputs)
     summary["final_test"] = average_result_list(test_outputs)
+    summary["best_val_ckpt"] = best_val_ckpt or ""
     summary["peak_vram_mb"] = (
         float(torch.cuda.max_memory_allocated() / 1024 / 1024) if torch.cuda.is_available() else 0.0
     )
