@@ -74,9 +74,9 @@ ORG_NAME = "exp001"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "gated_meanmax_resattn_pool_bimamba_20k_3kstep"
+CASE_NAME = "normtemp_resattn_pool_bimamba_20k_3kstep"
 MODEL_CONFIG_NAME = "gene_express_bimamba_MI_RNP"
-EXPERIMENT_NOTES = "在 3000 step 预算下测试门控均值-最大池化加轻量残差注意力校正"
+EXPERIMENT_NOTES = "在 3000 step 预算下测试残差注意力分量的LayerNorm+可学习温度缩放"
 
 STEP_BUDGET = 3000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -510,6 +510,8 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
         )
         self.attn_pool_score = nn.Linear(config.d_model, 1)
         self.residual_pool_gate = nn.Linear(config.d_model * 2, config.d_model)
+        self.residual_delta_norm = nn.LayerNorm(config.d_model)
+        self.residual_delta_logit = nn.Parameter(torch.tensor(0.0))
         nn.init.constant_(self.residual_pool_gate.bias, -2.0)
 
         marginal_mean = torch.tensor([config.marginal_mean])
@@ -740,7 +742,9 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
         residual_gate = torch.sigmoid(
             self.residual_pool_gate(torch.cat([base_pooled_hidden, attn_pooled_hidden], dim=-1))
         )
-        hidden_states = base_pooled_hidden + residual_gate * (attn_pooled_hidden - base_pooled_hidden)
+        residual_delta = self.residual_delta_norm(attn_pooled_hidden - base_pooled_hidden)
+        residual_temperature = 0.5 + torch.sigmoid(self.residual_delta_logit)
+        hidden_states = base_pooled_hidden + residual_gate * (residual_temperature * residual_delta)
         p_embed = torch.cat([hidden_states, rna_feat], dim=-1) if self.config.useRNAFeat else hidden_states
         logits = self.pToExpr(p_embed).float()
         return logits, aux_infor, mask
