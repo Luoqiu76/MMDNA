@@ -74,9 +74,9 @@ ORG_NAME = "exp001"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "peakspread_bimamba_20k_3kstep"
+CASE_NAME = "baseline_bimamba_20k_3kstep"
 MODEL_CONFIG_NAME = "gene_express_bimamba_MI_RNP"
-EXPERIMENT_NOTES = "在 3000 step 预算下测试带局部 peak 扩散的 BiMamba 变体，优先比较模型改动本身"
+EXPERIMENT_NOTES = "在 3000 step 预算下测试 GeneBiMambaMIRNP baseline"
 
 STEP_BUDGET = 3000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -109,7 +109,6 @@ MODEL_OVERRIDES = [
     "model.config.prior_scale_factor=10.0",
     "model.config.marginal_mean=0.1",
     "model.config.beta_min=1",
-    "model.config.max_pool_size=65",
 ]
 
 # ==== 工具函数 ====
