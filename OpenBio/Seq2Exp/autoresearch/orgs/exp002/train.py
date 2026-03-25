@@ -73,16 +73,15 @@ ORG_NAME = "exp002"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "anchor_best_200k"
+CASE_NAME = "anchor_best_200k_3kstep"
 MODEL_CONFIG_NAME = "mm_tokenize_0323_family"
-EXPERIMENT_NOTES = "200k 序列长度下的当前最佳 anchor 时间预算基线"
+EXPERIMENT_NOTES = "在 3000 step 预算下测试当前最佳 anchor 母体，后续优先做模型结构改动而不是只调参"
 
-TIME_BUDGET_SECONDS = 300.0
-WARMUP_GLOBAL_STEPS = 10
-HARD_TIMEOUT_SECONDS = 600.0
-TRAIN_MAX_STEPS = 200
-TRAIN_LIMIT_TRAIN_BATCHES = 200
-TRAIN_VAL_CHECK_INTERVAL = 10
+STEP_BUDGET = 3000
+HARD_TIMEOUT_SECONDS = 7200.0
+TRAIN_MAX_STEPS = STEP_BUDGET
+TRAIN_LIMIT_TRAIN_BATCHES = 1.0
+TRAIN_VAL_CHECK_INTERVAL = 100
 FIT_LIMIT_VAL_BATCHES = 0.1
 EVAL_LIMIT_VAL_BATCHES = 0.1
 EVAL_LIMIT_TEST_BATCHES = 0.1
@@ -1232,17 +1231,15 @@ class OrgLightningModule(pl.LightningModule):
 
 
 # ==== 时间预算控制 ====
-class WallClockBudgetCallback(pl.Callback):
+class StepBudgetCallback(pl.Callback):
     def __init__(
         self,
-        time_budget_seconds: float,
-        warmup_global_steps: int,
+        step_budget: int,
         hard_timeout_seconds: float,
         print_every_n_steps: int = 10,
     ) -> None:
         super().__init__()
-        self.time_budget_seconds = float(time_budget_seconds)
-        self.warmup_global_steps = int(warmup_global_steps)
+        self.step_budget = int(step_budget)
         self.hard_timeout_seconds = float(hard_timeout_seconds)
         self.print_every_n_steps = int(print_every_n_steps)
         self.fit_started_at: float | None = None
@@ -1267,8 +1264,7 @@ class WallClockBudgetCallback(pl.Callback):
         self.timed_steps = 0
         self.stop_reason = ""
         print(
-            f"[TimeBudget] budget={self.time_budget_seconds:.1f}s "
-            f"warmup_global_steps={self.warmup_global_steps} "
+            f"[StepBudget] budget={self.step_budget} steps "
             f"hard_timeout={self.hard_timeout_seconds:.1f}s"
         )
 
@@ -1294,21 +1290,20 @@ class WallClockBudgetCallback(pl.Callback):
             self.last_step_seconds = dt
             self.current_step_started_at = None
             self.last_seen_global_step = current_global_step
-            if current_global_step > self.warmup_global_steps:
-                self.total_training_seconds += dt
-                self.timed_steps += 1
+            self.total_training_seconds += dt
+            self.timed_steps += 1
             if self.print_every_n_steps > 0 and (
                 current_global_step == 1 or current_global_step % self.print_every_n_steps == 0
             ):
-                progress = min(self.total_training_seconds / self.time_budget_seconds, 1.0)
-                remaining = max(0.0, self.time_budget_seconds - self.total_training_seconds)
+                progress = min(current_global_step / self.step_budget, 1.0)
+                remaining_steps = max(0, self.step_budget - current_global_step)
                 print(
-                    f"[TimeBudget] step={current_global_step} progress={progress * 100:.1f}% "
-                    f"timed={self.total_training_seconds:.1f}s remaining={remaining:.1f}s "
+                    f"[StepBudget] step={current_global_step} progress={progress * 100:.1f}% "
+                    f"timed={self.total_training_seconds:.1f}s remaining_steps={remaining_steps} "
                     f"step_dt={dt:.3f}s"
                 )
-            if current_global_step > self.warmup_global_steps and self.total_training_seconds >= self.time_budget_seconds:
-                self.stop_reason = "time_budget_reached"
+            if current_global_step >= self.step_budget:
+                self.stop_reason = "step_budget_reached"
                 trainer.should_stop = True
 
         if self.fit_started_at is not None and (time.time() - self.fit_started_at) >= self.hard_timeout_seconds:
@@ -1323,7 +1318,7 @@ class WallClockBudgetCallback(pl.Callback):
             "last_step_seconds": float(self.last_step_seconds),
             "num_steps": int(self.last_seen_global_step),
             "timed_steps": int(self.timed_steps),
-            "stop_reason": self.stop_reason or "finished",
+            "stop_reason": self.stop_reason or ("step_budget_reached" if self.last_seen_global_step >= self.step_budget else "finished"),
         }
 
 
@@ -1426,9 +1421,8 @@ def run_training(config) -> Dict[str, Any]:
     if config.train.single_CV:
         config.dataset.k_fold = int(config.train.single_CV)
 
-    budget_callback = WallClockBudgetCallback(
-        time_budget_seconds=TIME_BUDGET_SECONDS,
-        warmup_global_steps=WARMUP_GLOBAL_STEPS,
+    budget_callback = StepBudgetCallback(
+        step_budget=STEP_BUDGET,
         hard_timeout_seconds=HARD_TIMEOUT_SECONDS,
         print_every_n_steps=TREND_PRINT_EVERY,
     )
@@ -1600,7 +1594,8 @@ def run_experiment(*, dry_run: bool) -> Dict[str, object]:
                 existing = {}
             existing["final_val"] = final_val
             existing["final_test"] = final_test
-            existing["time_budget"] = {
+            existing["step_budget"] = {
+                "budget_steps": STEP_BUDGET,
                 "training_seconds": summary.get("training_seconds"),
                 "total_seconds": summary.get("total_seconds"),
                 "num_steps": summary.get("num_steps"),
