@@ -74,9 +74,9 @@ ORG_NAME = "exp001"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "gated_meanmax_pool_bimamba_20k_3kstep"
+CASE_NAME = "gated_meanmax_resattn_pool_bimamba_20k_3kstep"
 MODEL_CONFIG_NAME = "gene_express_bimamba_MI_RNP"
-EXPERIMENT_NOTES = "在 3000 step 预算下测试编码器输出的门控均值-最大池化"
+EXPERIMENT_NOTES = "在 3000 step 预算下测试门控均值-最大池化加轻量残差注意力校正"
 
 STEP_BUDGET = 3000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -508,6 +508,9 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
             nn.Linear(config.d_model * 2, config.d_model),
             nn.Sigmoid(),
         )
+        self.attn_pool_score = nn.Linear(config.d_model, 1)
+        self.residual_pool_gate = nn.Linear(config.d_model * 2, config.d_model)
+        nn.init.constant_(self.residual_pool_gate.bias, -2.0)
 
         marginal_mean = torch.tensor([config.marginal_mean])
         self.marginal_beta = (1 - marginal_mean) / marginal_mean
@@ -730,7 +733,14 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
         mean_hidden_states = torch.mean(hidden_states, dim=1)
         max_hidden_states = torch.max(hidden_states, dim=1).values
         pool_gate = self.pool_gate(torch.cat([mean_hidden_states, max_hidden_states], dim=-1))
-        hidden_states = pool_gate * mean_hidden_states + (1.0 - pool_gate) * max_hidden_states
+        base_pooled_hidden = pool_gate * mean_hidden_states + (1.0 - pool_gate) * max_hidden_states
+        attn_scores = self.attn_pool_score(hidden_states).squeeze(-1)
+        attn_weights = torch.softmax(attn_scores, dim=1).unsqueeze(-1)
+        attn_pooled_hidden = torch.sum(hidden_states * attn_weights, dim=1)
+        residual_gate = torch.sigmoid(
+            self.residual_pool_gate(torch.cat([base_pooled_hidden, attn_pooled_hidden], dim=-1))
+        )
+        hidden_states = base_pooled_hidden + residual_gate * (attn_pooled_hidden - base_pooled_hidden)
         p_embed = torch.cat([hidden_states, rna_feat], dim=-1) if self.config.useRNAFeat else hidden_states
         logits = self.pToExpr(p_embed).float()
         return logits, aux_infor, mask
