@@ -74,9 +74,9 @@ ORG_NAME = "exp001"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "fullbudget_bimamba_20k"
+CASE_NAME = "peakspread_bimamba_20k"
 MODEL_CONFIG_NAME = "gene_express_bimamba_MI_RNP"
-EXPERIMENT_NOTES = "修正 quick 配置未吃满 5 分钟训练预算的问题，重新校准 20k GeneBiMambaMIRNP baseline"
+EXPERIMENT_NOTES = "在 full-budget BiMamba baseline 上给先验信号加局部 max-pool 扩散，强化稀疏峰值区域的影响"
 
 TIME_BUDGET_SECONDS = 300.0
 WARMUP_GLOBAL_STEPS = 10
@@ -110,6 +110,7 @@ MODEL_OVERRIDES = [
     "model.config.prior_scale_factor=10.0",
     "model.config.marginal_mean=0.1",
     "model.config.beta_min=1",
+    "model.config.max_pool_size=65",
 ]
 
 # ==== 工具函数 ====
