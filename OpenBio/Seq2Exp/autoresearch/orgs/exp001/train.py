@@ -74,9 +74,9 @@ ORG_NAME = "exp001"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "asym_deltaslope_signedscale_deadzone_resgate_normtemp_pool_bimamba_20k_3kstep"
+CASE_NAME = "groupwise_asym_deltaslope_signedscale_deadzone_resgate_normtemp_pool_bimamba_20k_3kstep"
 MODEL_CONFIG_NAME = "gene_express_bimamba_MI_RNP"
-EXPERIMENT_NOTES = "在 3000 step 预算下测试 deadzone signed gate 中正负分离全局 residual-delta 线性斜率（weak asymmetric delta slopes）+残差LayerNorm温度缩放"
+EXPERIMENT_NOTES = "在 3000 step 预算下测试 deadzone signed gate 中正负分离的按通道分组 residual-delta 线性斜率（group-wise asymmetric delta slopes）+残差LayerNorm温度缩放"
 
 STEP_BUDGET = 3000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -513,8 +513,17 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
         self.residual_gate_norm = nn.LayerNorm(config.d_model)
         self.residual_delta_norm = nn.LayerNorm(config.d_model)
         self.residual_delta_logit = nn.Parameter(torch.tensor(0.0))
-        self.residual_delta_pos_slope_logit = nn.Parameter(torch.tensor(0.0))
-        self.residual_delta_neg_slope_logit = nn.Parameter(torch.tensor(0.0))
+        self.residual_delta_group_count = min(8, int(config.d_model))
+        self.residual_delta_pos_group_slope_logits = nn.Parameter(torch.zeros(self.residual_delta_group_count))
+        self.residual_delta_neg_group_slope_logits = nn.Parameter(torch.zeros(self.residual_delta_group_count))
+        channel_indices = torch.arange(config.d_model, dtype=torch.long)
+        group_indices = torch.div(
+            channel_indices * self.residual_delta_group_count,
+            int(config.d_model),
+            rounding_mode="floor",
+        )
+        group_indices = torch.clamp(group_indices, max=self.residual_delta_group_count - 1)
+        self.register_buffer("residual_delta_group_indices", group_indices, persistent=False)
         self.residual_gate_pos_scale_logit = nn.Parameter(torch.tensor(-1.0))
         self.residual_gate_neg_scale_logit = nn.Parameter(torch.tensor(-1.0))
         self.residual_gate_deadzone_logit = nn.Parameter(torch.tensor(0.0))
@@ -756,8 +765,10 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
         residual_delta = self.residual_delta_norm(attn_pooled_hidden - base_pooled_hidden)
         residual_temperature = 0.5 + torch.sigmoid(self.residual_delta_logit)
         residual_delta = residual_temperature * residual_delta
-        residual_delta_pos_slope = 0.75 + 0.5 * torch.sigmoid(self.residual_delta_pos_slope_logit)
-        residual_delta_neg_slope = 0.75 + 0.5 * torch.sigmoid(self.residual_delta_neg_slope_logit)
+        residual_delta_pos_group_slope = 0.75 + 0.5 * torch.sigmoid(self.residual_delta_pos_group_slope_logits)
+        residual_delta_neg_group_slope = 0.75 + 0.5 * torch.sigmoid(self.residual_delta_neg_group_slope_logits)
+        residual_delta_pos_slope = residual_delta_pos_group_slope[self.residual_delta_group_indices].unsqueeze(0)
+        residual_delta_neg_slope = residual_delta_neg_group_slope[self.residual_delta_group_indices].unsqueeze(0)
         residual_delta_slope = torch.where(residual_delta >= 0, residual_delta_pos_slope, residual_delta_neg_slope)
         hidden_states = base_pooled_hidden + (residual_gate_scale * residual_gate) * (residual_delta_slope * residual_delta)
         p_embed = torch.cat([hidden_states, rna_feat], dim=-1) if self.config.useRNAFeat else hidden_states
