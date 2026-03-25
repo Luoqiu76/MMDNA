@@ -74,16 +74,16 @@ ORG_NAME = "exp001"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "peakspread_bimamba_20k"
+CASE_NAME = "denseval_peakspread_bimamba_20k"
 MODEL_CONFIG_NAME = "gene_express_bimamba_MI_RNP"
-EXPERIMENT_NOTES = "在 full-budget BiMamba baseline 上给先验信号加局部 max-pool 扩散，强化稀疏峰值区域的影响"
+EXPERIMENT_NOTES = "在 peakspread 改进版上把验证间隔从 200 步加密到 50 步，提升 best checkpoint 选点密度"
 
 TIME_BUDGET_SECONDS = 300.0
 WARMUP_GLOBAL_STEPS = 10
 HARD_TIMEOUT_SECONDS = 900.0
 TRAIN_MAX_STEPS = 5000
 TRAIN_LIMIT_TRAIN_BATCHES = 5000
-TRAIN_VAL_CHECK_INTERVAL = 200
+TRAIN_VAL_CHECK_INTERVAL = 50
 FIT_LIMIT_VAL_BATCHES = 0.1
 EVAL_LIMIT_VAL_BATCHES = 0.1
 EVAL_LIMIT_TEST_BATCHES = 0.1
