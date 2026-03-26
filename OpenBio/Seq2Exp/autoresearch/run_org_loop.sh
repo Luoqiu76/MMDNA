@@ -10,11 +10,11 @@
 # 3. 不再只靠 prompt 约束；关键流程由脚本显式控制
 #
 # 用法：
-#   ./autoresearch/run_org_loop.sh <org> <model> <tag> [max_hours]
+#   ./autoresearch/run_org_loop.sh <org> <model> <tag> [max_hours] [reasoning_effort] [verbosity]
 #
 # 示例：
-#   ./autoresearch/run_org_loop.sh exp001 gpt-5.3-codex mar25 6
-#   ./autoresearch/run_org_loop.sh exp002 gpt-5.3-codex anchorloop 8
+#   ./autoresearch/run_org_loop.sh exp001 gpt-5.3-codex mar25 6 xhigh low
+#   ./autoresearch/run_org_loop.sh exp002 gpt-5.3-codex anchorloop 8 high medium
 #
 # 输出：
 #   autoresearch/loop_runs/<org>_<tag>/
@@ -33,16 +33,21 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 用法：
-  run_org_loop.sh <org> <model> <tag> [max_hours]
+  run_org_loop.sh <org> <model> <tag> [max_hours] [reasoning_effort] [verbosity]
 
 参数：
   org         autoresearch org 名，例如 exp001 / exp002
   model       codex exec 使用的模型名，例如 gpt-5.3-codex
   tag         本次循环的唯一标签，会进入分支名和输出目录名
   max_hours   最长运行小时数，默认 6
+  reasoning_effort
+              Codex 推理强度，默认 xhigh
+              常用取值：minimal / low / medium / high / xhigh
+  verbosity   Codex 输出冗长度，默认 low
+              常用取值：low / medium / high
 
 示例：
-  ./autoresearch/run_org_loop.sh exp001 gpt-5.3-codex mar25 6
+  ./autoresearch/run_org_loop.sh exp001 gpt-5.3-codex mar25 6 xhigh low
 EOF
 }
 
@@ -55,6 +60,8 @@ ORG="${1:-}"
 MODEL="${2:-}"
 TAG="${3:-}"
 MAX_HOURS="${4:-6}"
+REASONING_EFFORT="${5:-${MODEL_REASONING_EFFORT:-xhigh}}"
+MODEL_VERBOSITY="${6:-${MODEL_VERBOSITY:-low}}"
 
 if [[ -z "$ORG" || -z "$MODEL" || -z "$TAG" ]]; then
   usage
@@ -315,6 +322,8 @@ sync_runtime_files_into_worktree
   echo "Seq2Exp Autoresearch Loop - $(date -Iseconds)"
   echo "org: ${ORG}"
   echo "model: ${MODEL}"
+  echo "reasoning_effort: ${REASONING_EFFORT}"
+  echo "verbosity: ${MODEL_VERBOSITY}"
   echo "tag: ${TAG}"
   echo "base_branch: ${BASE_BRANCH}"
   echo "base_commit: ${BASE_COMMIT}"
@@ -360,13 +369,17 @@ while true; do
 
   (
     cd "$WORKTREE_DIR"
-    CUDA_VISIBLE_DEVICES="$GPU_INDEX" \
-      codex exec \
-      -m "$MODEL" \
-      --dangerously-bypass-approvals-and-sandbox \
-      -C "$WORKTREE_DIR" \
-      -o "$LAST_MESSAGE" \
+    CMD=(
+      codex exec
+      -m "$MODEL"
+      -c "model_reasoning_effort=\"$REASONING_EFFORT\""
+      -c "model_verbosity=\"$MODEL_VERBOSITY\""
+      --dangerously-bypass-approvals-and-sandbox
+      -C "$WORKTREE_DIR"
+      -o "$LAST_MESSAGE"
       "$PROMPT"
+    )
+    CUDA_VISIBLE_DEVICES="$GPU_INDEX" "${CMD[@]}"
   ) 2>&1 | tee -a "$OUTPUT_LOG" || true
 
   POST_HEAD="$(git -C "$WORKTREE_DIR" rev-parse HEAD)"
@@ -452,6 +465,8 @@ done
   echo "========== 最终结果汇总 =========="
   echo "org: ${ORG}"
   echo "model: ${MODEL}"
+  echo "reasoning_effort: ${REASONING_EFFORT}"
+  echo "verbosity: ${MODEL_VERBOSITY}"
   echo "tag: ${TAG}"
   echo "total_iterations: ${ITER}"
   echo "total_seconds: $(( $(date +%s) - RUN_START ))"
