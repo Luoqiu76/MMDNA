@@ -74,9 +74,9 @@ ORG_NAME = "exp004"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "interaction_diff_gate_bimamba_20k_bs8_1kstep_fullvaltest_eval24"
+CASE_NAME = "dual_branch_interaction_gate_bimamba_20k_bs8_1kstep_fullvaltest_eval24"
 MODEL_CONFIG_NAME = "gene_express_bimamba_MI_RNP"
-EXPERIMENT_NOTES = "在 1000 step 预算下测试差异感知交互门控融合：token gate 输入使用 [seq, signal, seq*signal, |seq-signal|]，在保留交互项的同时显式建模逐通道差异"
+EXPERIMENT_NOTES = "在 1000 step 预算下测试解耦双分支交互门控融合：将 signal 分支与 seq*signal 交互分支分开建模并分别门控，以提升融合表达能力与稳定性"
 
 STEP_BUDGET = 1000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -299,10 +299,13 @@ def gated_signal_fusion(
     seq_input_embeds: torch.Tensor,
     signal_input_embeds: torch.Tensor,
     signal_mix_logit: torch.Tensor,
+    signal_interaction_mix_logit: torch.Tensor,
     signal_gate_layer: nn.Linear,
 ) -> torch.Tensor:
-    global_mix = torch.sigmoid(signal_mix_logit).view(1, 1, -1)
-    global_mix = global_mix.to(device=seq_input_embeds.device, dtype=seq_input_embeds.dtype)
+    global_signal_mix = torch.sigmoid(signal_mix_logit).view(1, 1, -1)
+    global_signal_mix = global_signal_mix.to(device=seq_input_embeds.device, dtype=seq_input_embeds.dtype)
+    global_interaction_mix = torch.sigmoid(signal_interaction_mix_logit).view(1, 1, -1)
+    global_interaction_mix = global_interaction_mix.to(device=seq_input_embeds.device, dtype=seq_input_embeds.dtype)
     gate_inputs = torch.cat(
         [
             seq_input_embeds,
@@ -313,8 +316,11 @@ def gated_signal_fusion(
         dim=-1,
     )
     token_mix = torch.sigmoid(signal_gate_layer(gate_inputs))
-    mix = global_mix * token_mix
-    return seq_input_embeds + signal_input_embeds * mix
+    token_signal_mix, token_interaction_mix = torch.chunk(token_mix, chunks=2, dim=-1)
+    signal_mix = global_signal_mix * token_signal_mix
+    interaction_mix = global_interaction_mix * token_interaction_mix
+    interaction_term = seq_input_embeds * signal_input_embeds
+    return seq_input_embeds + signal_input_embeds * signal_mix + interaction_term * interaction_mix
 
 
 def beta_fn(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -353,7 +359,8 @@ class ModelMaskLocal(CaduceusPreTrainedModel):
         if config.interact == "concat":
             self.signal_input_layer = nn.Linear(config.signal_size, config.d_model)
             self.signal_mix_logit = nn.Parameter(torch.zeros(config.d_model))
-            self.signal_gate_layer = nn.Linear(config.d_model * 4, config.d_model)
+            self.signal_interaction_mix_logit = nn.Parameter(torch.full((config.d_model,), -2.0))
+            self.signal_gate_layer = nn.Linear(config.d_model * 4, config.d_model * 2)
 
         gen_config = copy.deepcopy(config)
         gen_config.n_layer = config.gen_n_layer
@@ -439,6 +446,7 @@ class ModelMaskLocal(CaduceusPreTrainedModel):
                 seq_input_embeds,
                 signal_input_embeds,
                 self.signal_mix_logit,
+                self.signal_interaction_mix_logit,
                 self.signal_gate_layer,
             )
             if self.config.gen_signal:
@@ -490,7 +498,8 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
         if config.interact == "concat":
             self.signal_input_layer = nn.Linear(config.signal_size, config.d_model)
             self.signal_mix_logit = nn.Parameter(torch.zeros(config.d_model))
-            self.signal_gate_layer = nn.Linear(config.d_model * 4, config.d_model)
+            self.signal_interaction_mix_logit = nn.Parameter(torch.full((config.d_model,), -2.0))
+            self.signal_gate_layer = nn.Linear(config.d_model * 4, config.d_model * 2)
 
         if config.pos_enc:
             self.pos_emb = nn.Parameter(torch.zeros(1, config.seq_range, config.d_model))
@@ -643,6 +652,7 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
                 seq_input_embeds,
                 signal_input_embeds,
                 self.signal_mix_logit,
+                self.signal_interaction_mix_logit,
                 self.signal_gate_layer,
             )
             inputs_embeds_enc = fused_embeds
