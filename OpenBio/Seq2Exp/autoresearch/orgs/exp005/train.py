@@ -74,9 +74,9 @@ ORG_NAME = "exp005"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "adaptive_multiscale_stable_prior_tokenizer_bimamba_20k_bs8_1kstep_fullvaltest_eval24"
+CASE_NAME = "adaptive_confident_sparse_overlap_prior_tokenizer_bimamba_20k_bs8_1kstep_fullvaltest_eval24"
 MODEL_CONFIG_NAME = "gene_express_bimamba_MI_RNP"
-EXPERIMENT_NOTES = "在交互门控 backbone 上将自适应先验升级为短程/长程边界混合并加入边界分歧抑制，让多模态在分辨率选择中更稳健地参与 tokenization"
+EXPERIMENT_NOTES = "在多尺度稳定先验上加入高置信稀疏 overlap 边界门控：仅在短/长边界高强度且一致时激活邻域重叠分支，减少边界扩散对 tokenization 的干扰"
 
 STEP_BUDGET = 1000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -325,15 +325,21 @@ def adaptive_prior_gain(
     long_boundary_logit: torch.Tensor,
     boundary_mix_logit: torch.Tensor,
     resolution_logit: torch.Tensor,
+    overlap_boundary_logit: torch.Tensor,
+    overlap_mix_logit: torch.Tensor,
+    overlap_confidence_logit: torch.Tensor,
 ) -> torch.Tensor:
     short_boundary = boundary_strength(prior_signal)
     long_boundary = boundary_strength(smooth_avg(prior_signal, window_size=17))
+    overlap_boundary = smooth_avg(short_boundary, window_size=5)
     centered_signal = prior_signal - prior_signal.mean(dim=1, keepdim=True)
     centered_short_boundary = short_boundary - short_boundary.mean(dim=1, keepdim=True)
     centered_long_boundary = long_boundary - long_boundary.mean(dim=1, keepdim=True)
+    centered_overlap_boundary = overlap_boundary - overlap_boundary.mean(dim=1, keepdim=True)
     signal_gate = torch.sigmoid(centered_signal * value_logit.view(1, 1, -1))
     short_boundary_gate = torch.sigmoid(centered_short_boundary * short_boundary_logit.view(1, 1, -1))
     long_boundary_gate = torch.sigmoid(centered_long_boundary * long_boundary_logit.view(1, 1, -1))
+    overlap_boundary_gate = torch.sigmoid(centered_overlap_boundary * overlap_boundary_logit.view(1, 1, -1))
     resolution_base = torch.sigmoid(resolution_logit).view(1, 1, -1)
     resolution_context = torch.sigmoid(centered_short_boundary - centered_long_boundary)
     short_resolution_weight = 0.5 * resolution_base + 0.5 * resolution_context
@@ -344,6 +350,14 @@ def adaptive_prior_gain(
     boundary_disagreement = torch.abs(centered_short_boundary - centered_long_boundary)
     boundary_stability = torch.exp(-boundary_disagreement)
     boundary_gate = 0.5 + (boundary_gate - 0.5) * (0.5 + 0.5 * boundary_stability)
+    boundary_salience = 0.5 * (
+        torch.tanh(torch.abs(centered_short_boundary)) + torch.tanh(torch.abs(centered_long_boundary))
+    )
+    overlap_confidence = boundary_salience * boundary_stability
+    overlap_confidence_bias = torch.sigmoid(overlap_confidence_logit).view(1, 1, -1)
+    overlap_activation = torch.sigmoid((overlap_confidence - 0.2) * (4.0 + 4.0 * overlap_confidence_bias))
+    overlap_mix = torch.sigmoid(overlap_mix_logit).view(1, 1, -1) * overlap_activation
+    boundary_gate = (1.0 - overlap_mix) * boundary_gate + overlap_mix * overlap_boundary_gate
     boundary_mix = torch.sigmoid(boundary_mix_logit).view(1, 1, -1)
     return 0.8 + 0.4 * ((1.0 - boundary_mix) * signal_gate + boundary_mix * boundary_gate)
 
@@ -447,6 +461,9 @@ class ModelMaskLocal(CaduceusPreTrainedModel):
         self.prior_long_boundary_logit = nn.Parameter(torch.zeros(num_prior_channels))
         self.prior_boundary_mix_logit = nn.Parameter(torch.full((num_prior_channels,), -0.2))
         self.prior_resolution_logit = nn.Parameter(torch.full((num_prior_channels,), -0.4))
+        self.prior_overlap_boundary_logit = nn.Parameter(torch.zeros(num_prior_channels))
+        self.prior_overlap_mix_logit = nn.Parameter(torch.full((num_prior_channels,), -2.0))
+        self.prior_overlap_confidence_logit = nn.Parameter(torch.full((num_prior_channels,), -0.2))
         self.mask_output = nn.Linear(config.d_model, 2)
         self.post_init()
 
@@ -496,6 +513,9 @@ class ModelMaskLocal(CaduceusPreTrainedModel):
             long_boundary_logit=self.prior_long_boundary_logit[:num_prior_channels],
             boundary_mix_logit=self.prior_boundary_mix_logit[:num_prior_channels],
             resolution_logit=self.prior_resolution_logit[:num_prior_channels],
+            overlap_boundary_logit=self.prior_overlap_boundary_logit[:num_prior_channels],
+            overlap_mix_logit=self.prior_overlap_mix_logit[:num_prior_channels],
+            overlap_confidence_logit=self.prior_overlap_confidence_logit[:num_prior_channels],
         )
         self.prior_dists = []
         for i in range(num_prior_channels):
@@ -618,6 +638,9 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
             self.prior_long_boundary_logit = nn.Parameter(torch.zeros(num_prior_channels))
             self.prior_boundary_mix_logit = nn.Parameter(torch.full((num_prior_channels,), -0.2))
             self.prior_resolution_logit = nn.Parameter(torch.full((num_prior_channels,), -0.4))
+            self.prior_overlap_boundary_logit = nn.Parameter(torch.zeros(num_prior_channels))
+            self.prior_overlap_mix_logit = nn.Parameter(torch.full((num_prior_channels,), -2.0))
+            self.prior_overlap_confidence_logit = nn.Parameter(torch.full((num_prior_channels,), -0.2))
             self.mask_output = nn.Linear(config.d_model, 2)
 
             if config.only_x_sig:
@@ -689,6 +712,9 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
             long_boundary_logit=self.prior_long_boundary_logit[:num_prior_channels],
             boundary_mix_logit=self.prior_boundary_mix_logit[:num_prior_channels],
             resolution_logit=self.prior_resolution_logit[:num_prior_channels],
+            overlap_boundary_logit=self.prior_overlap_boundary_logit[:num_prior_channels],
+            overlap_mix_logit=self.prior_overlap_mix_logit[:num_prior_channels],
+            overlap_confidence_logit=self.prior_overlap_confidence_logit[:num_prior_channels],
         )
         self.prior_dists = []
         for i in range(num_prior_channels):
