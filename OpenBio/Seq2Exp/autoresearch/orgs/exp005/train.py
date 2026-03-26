@@ -74,9 +74,9 @@ ORG_NAME = "exp005"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "adaptive_boundary_overlap_prior_tokenizer_bimamba_20k_bs8_1kstep_fullvaltest_eval24"
+CASE_NAME = "adaptive_multiscale_stable_prior_tokenizer_bimamba_20k_bs8_1kstep_fullvaltest_eval24"
 MODEL_CONFIG_NAME = "gene_express_bimamba_MI_RNP"
-EXPERIMENT_NOTES = "在交互门控 backbone 上引入边界感知的自适应先验缩放：让多模态信号值与局部边界强度共同调节逐位 prior alpha，以支持可重叠软分词边界"
+EXPERIMENT_NOTES = "在交互门控 backbone 上将自适应先验升级为短程/长程边界混合并加入边界分歧抑制，让多模态在分辨率选择中更稳健地参与 tokenization"
 
 STEP_BUDGET = 1000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -302,19 +302,48 @@ def smooth_max(tensor: torch.Tensor, window_size: int) -> torch.Tensor:
     return F.max_pool1d(tensor, kernel_size=window_size, stride=1, padding=(window_size - 1) // 2).squeeze(1)
 
 
+def smooth_avg(signal: torch.Tensor, window_size: int) -> torch.Tensor:
+    if window_size <= 1:
+        return signal
+    if window_size % 2 == 0:
+        window_size += 1
+    signal_t = signal.transpose(1, 2)
+    smoothed = F.avg_pool1d(signal_t, kernel_size=window_size, stride=1, padding=(window_size - 1) // 2)
+    return smoothed.transpose(1, 2)
+
+
+def boundary_strength(signal: torch.Tensor) -> torch.Tensor:
+    left = torch.cat([signal[:, :1, :], signal[:, :-1, :]], dim=1)
+    right = torch.cat([signal[:, 1:, :], signal[:, -1:, :]], dim=1)
+    return 0.5 * (signal - left).abs() + 0.5 * (right - signal).abs()
+
+
 def adaptive_prior_gain(
     prior_signal: torch.Tensor,
     value_logit: torch.Tensor,
-    boundary_logit: torch.Tensor,
+    short_boundary_logit: torch.Tensor,
+    long_boundary_logit: torch.Tensor,
     boundary_mix_logit: torch.Tensor,
+    resolution_logit: torch.Tensor,
 ) -> torch.Tensor:
-    left = torch.cat([prior_signal[:, :1, :], prior_signal[:, :-1, :]], dim=1)
-    right = torch.cat([prior_signal[:, 1:, :], prior_signal[:, -1:, :]], dim=1)
-    boundary_strength = 0.5 * (prior_signal - left).abs() + 0.5 * (right - prior_signal).abs()
+    short_boundary = boundary_strength(prior_signal)
+    long_boundary = boundary_strength(smooth_avg(prior_signal, window_size=17))
     centered_signal = prior_signal - prior_signal.mean(dim=1, keepdim=True)
-    centered_boundary = boundary_strength - boundary_strength.mean(dim=1, keepdim=True)
+    centered_short_boundary = short_boundary - short_boundary.mean(dim=1, keepdim=True)
+    centered_long_boundary = long_boundary - long_boundary.mean(dim=1, keepdim=True)
     signal_gate = torch.sigmoid(centered_signal * value_logit.view(1, 1, -1))
-    boundary_gate = torch.sigmoid(centered_boundary * boundary_logit.view(1, 1, -1))
+    short_boundary_gate = torch.sigmoid(centered_short_boundary * short_boundary_logit.view(1, 1, -1))
+    long_boundary_gate = torch.sigmoid(centered_long_boundary * long_boundary_logit.view(1, 1, -1))
+    resolution_base = torch.sigmoid(resolution_logit).view(1, 1, -1)
+    resolution_context = torch.sigmoid(centered_short_boundary - centered_long_boundary)
+    short_resolution_weight = 0.5 * resolution_base + 0.5 * resolution_context
+    boundary_gate = (
+        short_resolution_weight * short_boundary_gate
+        + (1.0 - short_resolution_weight) * long_boundary_gate
+    )
+    boundary_disagreement = torch.abs(centered_short_boundary - centered_long_boundary)
+    boundary_stability = torch.exp(-boundary_disagreement)
+    boundary_gate = 0.5 + (boundary_gate - 0.5) * (0.5 + 0.5 * boundary_stability)
     boundary_mix = torch.sigmoid(boundary_mix_logit).view(1, 1, -1)
     return 0.8 + 0.4 * ((1.0 - boundary_mix) * signal_gate + boundary_mix * boundary_gate)
 
@@ -414,8 +443,10 @@ class ModelMaskLocal(CaduceusPreTrainedModel):
         self.signal_betas = nn.Parameter(signal_beta, requires_grad=config.dist_param_grad)
         num_prior_channels = int(signal_beta.numel())
         self.prior_value_logit = nn.Parameter(torch.zeros(num_prior_channels))
-        self.prior_boundary_logit = nn.Parameter(torch.zeros(num_prior_channels))
+        self.prior_short_boundary_logit = nn.Parameter(torch.zeros(num_prior_channels))
+        self.prior_long_boundary_logit = nn.Parameter(torch.zeros(num_prior_channels))
         self.prior_boundary_mix_logit = nn.Parameter(torch.full((num_prior_channels,), -0.2))
+        self.prior_resolution_logit = nn.Parameter(torch.full((num_prior_channels,), -0.4))
         self.mask_output = nn.Linear(config.d_model, 2)
         self.post_init()
 
@@ -461,8 +492,10 @@ class ModelMaskLocal(CaduceusPreTrainedModel):
         prior_gain = adaptive_prior_gain(
             prior_signal=prior_signal,
             value_logit=self.prior_value_logit[:num_prior_channels],
-            boundary_logit=self.prior_boundary_logit[:num_prior_channels],
+            short_boundary_logit=self.prior_short_boundary_logit[:num_prior_channels],
+            long_boundary_logit=self.prior_long_boundary_logit[:num_prior_channels],
             boundary_mix_logit=self.prior_boundary_mix_logit[:num_prior_channels],
+            resolution_logit=self.prior_resolution_logit[:num_prior_channels],
         )
         self.prior_dists = []
         for i in range(num_prior_channels):
@@ -581,8 +614,10 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
             self.signal_betas = nn.Parameter(signal_beta, requires_grad=config.dist_param_grad)
             num_prior_channels = int(signal_beta.numel())
             self.prior_value_logit = nn.Parameter(torch.zeros(num_prior_channels))
-            self.prior_boundary_logit = nn.Parameter(torch.zeros(num_prior_channels))
+            self.prior_short_boundary_logit = nn.Parameter(torch.zeros(num_prior_channels))
+            self.prior_long_boundary_logit = nn.Parameter(torch.zeros(num_prior_channels))
             self.prior_boundary_mix_logit = nn.Parameter(torch.full((num_prior_channels,), -0.2))
+            self.prior_resolution_logit = nn.Parameter(torch.full((num_prior_channels,), -0.4))
             self.mask_output = nn.Linear(config.d_model, 2)
 
             if config.only_x_sig:
@@ -650,8 +685,10 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
         prior_gain = adaptive_prior_gain(
             prior_signal=prior_signal,
             value_logit=self.prior_value_logit[:num_prior_channels],
-            boundary_logit=self.prior_boundary_logit[:num_prior_channels],
+            short_boundary_logit=self.prior_short_boundary_logit[:num_prior_channels],
+            long_boundary_logit=self.prior_long_boundary_logit[:num_prior_channels],
             boundary_mix_logit=self.prior_boundary_mix_logit[:num_prior_channels],
+            resolution_logit=self.prior_resolution_logit[:num_prior_channels],
         )
         self.prior_dists = []
         for i in range(num_prior_channels):
