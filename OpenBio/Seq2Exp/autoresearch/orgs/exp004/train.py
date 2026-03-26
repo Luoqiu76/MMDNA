@@ -74,9 +74,9 @@ ORG_NAME = "exp004"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "interaction_base_competitive_gate_bimamba_20k_bs8_1kstep_fullvaltest_eval24"
+CASE_NAME = "bounded_centered_residual_interaction_gate_bimamba_20k_bs8_1kstep_fullvaltest_eval24"
 MODEL_CONFIG_NAME = "gene_express_bimamba_MI_RNP"
-EXPERIMENT_NOTES = "在 1000 step 预算下测试带底座的竞争式交互门控融合：signal 分支保留独立 sigmoid 门控，interaction 分支使用独立门控与分支 softmax 竞争门控的均值混合，以平衡稳定性与表达力"
+EXPERIMENT_NOTES = "在 1000 step 预算下测试有界中心化残差交互融合：保留带底座竞争式交互门控，仅将 interaction 分支改为 norm(raw)+delta*(raw-norm(raw))，其中 delta 为零初始化且按通道 0.1*tanh 有界，以减少对稳定主干的直接扰动"
 
 STEP_BUDGET = 1000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -303,6 +303,7 @@ def gated_signal_fusion(
     signal_gate_layer: nn.Linear,
     interaction_norm: nn.LayerNorm,
     interaction_scale_logit: torch.Tensor,
+    interaction_residual_delta_logit: torch.Tensor,
 ) -> torch.Tensor:
     global_signal_mix = torch.sigmoid(signal_mix_logit).view(1, 1, -1)
     global_signal_mix = global_signal_mix.to(device=seq_input_embeds.device, dtype=seq_input_embeds.dtype)
@@ -331,7 +332,14 @@ def gated_signal_fusion(
 
     signal_mix = global_signal_mix * token_signal_mix
     interaction_mix = global_interaction_mix * token_interaction_mix * global_interaction_scale
-    interaction_term = interaction_norm(seq_input_embeds * signal_input_embeds)
+    interaction_raw = seq_input_embeds * signal_input_embeds
+    interaction_base = interaction_norm(interaction_raw)
+    interaction_residual_delta = 0.1 * torch.tanh(interaction_residual_delta_logit).view(1, 1, -1)
+    interaction_residual_delta = interaction_residual_delta.to(
+        device=seq_input_embeds.device,
+        dtype=seq_input_embeds.dtype,
+    )
+    interaction_term = interaction_base + interaction_residual_delta * (interaction_raw - interaction_base)
     return seq_input_embeds + signal_input_embeds * signal_mix + interaction_term * interaction_mix
 
 
@@ -375,6 +383,7 @@ class ModelMaskLocal(CaduceusPreTrainedModel):
             self.signal_gate_layer = nn.Linear(config.d_model * 4, config.d_model * 2)
             self.signal_interaction_norm = nn.LayerNorm(config.d_model)
             self.signal_interaction_scale_logit = nn.Parameter(torch.full((config.d_model,), -2.5))
+            self.signal_interaction_delta_logit = nn.Parameter(torch.zeros(config.d_model))
 
         gen_config = copy.deepcopy(config)
         gen_config.n_layer = config.gen_n_layer
@@ -464,6 +473,7 @@ class ModelMaskLocal(CaduceusPreTrainedModel):
                 self.signal_gate_layer,
                 self.signal_interaction_norm,
                 self.signal_interaction_scale_logit,
+                self.signal_interaction_delta_logit,
             )
             if self.config.gen_signal:
                 inputs_embeds = fused_embeds
@@ -518,6 +528,7 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
             self.signal_gate_layer = nn.Linear(config.d_model * 4, config.d_model * 2)
             self.signal_interaction_norm = nn.LayerNorm(config.d_model)
             self.signal_interaction_scale_logit = nn.Parameter(torch.full((config.d_model,), -2.5))
+            self.signal_interaction_delta_logit = nn.Parameter(torch.zeros(config.d_model))
 
         if config.pos_enc:
             self.pos_emb = nn.Parameter(torch.zeros(1, config.seq_range, config.d_model))
@@ -674,6 +685,7 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
                 self.signal_gate_layer,
                 self.signal_interaction_norm,
                 self.signal_interaction_scale_logit,
+                self.signal_interaction_delta_logit,
             )
             inputs_embeds_enc = fused_embeds
             if self.config.gen_signal or self.config.enc_prd_ps:
