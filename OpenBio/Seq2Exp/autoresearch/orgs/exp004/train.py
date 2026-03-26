@@ -74,9 +74,9 @@ ORG_NAME = "exp004"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "interaction_aware_gate_bimamba_20k_bs8_1kstep_fullvaltest_eval24"
+CASE_NAME = "interaction_diff_gate_bimamba_20k_bs8_1kstep_fullvaltest_eval24"
 MODEL_CONFIG_NAME = "gene_express_bimamba_MI_RNP"
-EXPERIMENT_NOTES = "在 1000 step 预算下测试交互感知门控融合：token gate 输入从 [seq, signal] 扩展到 [seq, signal, seq*signal]，以显式建模序列-信号逐通道交互"
+EXPERIMENT_NOTES = "在 1000 step 预算下测试差异感知交互门控融合：token gate 输入使用 [seq, signal, seq*signal, |seq-signal|]，在保留交互项的同时显式建模逐通道差异"
 
 STEP_BUDGET = 1000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -304,7 +304,12 @@ def gated_signal_fusion(
     global_mix = torch.sigmoid(signal_mix_logit).view(1, 1, -1)
     global_mix = global_mix.to(device=seq_input_embeds.device, dtype=seq_input_embeds.dtype)
     gate_inputs = torch.cat(
-        [seq_input_embeds, signal_input_embeds, seq_input_embeds * signal_input_embeds],
+        [
+            seq_input_embeds,
+            signal_input_embeds,
+            seq_input_embeds * signal_input_embeds,
+            torch.abs(seq_input_embeds - signal_input_embeds),
+        ],
         dim=-1,
     )
     token_mix = torch.sigmoid(signal_gate_layer(gate_inputs))
@@ -348,7 +353,7 @@ class ModelMaskLocal(CaduceusPreTrainedModel):
         if config.interact == "concat":
             self.signal_input_layer = nn.Linear(config.signal_size, config.d_model)
             self.signal_mix_logit = nn.Parameter(torch.zeros(config.d_model))
-            self.signal_gate_layer = nn.Linear(config.d_model * 3, config.d_model)
+            self.signal_gate_layer = nn.Linear(config.d_model * 4, config.d_model)
 
         gen_config = copy.deepcopy(config)
         gen_config.n_layer = config.gen_n_layer
@@ -485,7 +490,7 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
         if config.interact == "concat":
             self.signal_input_layer = nn.Linear(config.signal_size, config.d_model)
             self.signal_mix_logit = nn.Parameter(torch.zeros(config.d_model))
-            self.signal_gate_layer = nn.Linear(config.d_model * 3, config.d_model)
+            self.signal_gate_layer = nn.Linear(config.d_model * 4, config.d_model)
 
         if config.pos_enc:
             self.pos_emb = nn.Parameter(torch.zeros(1, config.seq_range, config.d_model))
