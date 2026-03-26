@@ -74,9 +74,9 @@ ORG_NAME = "exp003"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "groupcenter_groupwise_asym_deltaslope_signedscale_deadzone_resgate_normtemp_pool_bimamba_20k_3kstep"
+CASE_NAME = "dualtemp_centerbias_attnpool_groupcenter_asym_deltaslope_signedscale_deadzone_resgate_normtemp_pool_bimamba_20k_3kstep"
 MODEL_CONFIG_NAME = "gene_express_bimamba_MI_RNP"
-EXPERIMENT_NOTES = "在 3000 step 预算下测试 deadzone signed gate 中按组零均值中心化的正负分离 residual-delta 线性斜率（group-centered group-wise asymmetric delta slopes）+残差LayerNorm温度缩放"
+EXPERIMENT_NOTES = "在 3000 step 预算下测试双温度中心偏置 attention pooling：在同一中心偏置打分上并行构建 sharp/smooth 两路 softmax 池化，再由样本门控融合，以兼顾中心尖峰位点与宽区域上下文"
 
 STEP_BUDGET = 3000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -509,6 +509,11 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
             nn.Sigmoid(),
         )
         self.attn_pool_score = nn.Linear(config.d_model, 1)
+        self.attn_center_bias_logit = nn.Parameter(torch.tensor(-1.0))
+        self.attn_center_power_logit = nn.Parameter(torch.tensor(0.0))
+        self.attn_sharp_temp_logit = nn.Parameter(torch.tensor(0.0))
+        self.attn_smooth_temp_logit = nn.Parameter(torch.tensor(0.0))
+        self.attn_dual_mix_gate = nn.Linear(config.d_model * 2, config.d_model)
         self.residual_pool_gate = nn.Linear(config.d_model * 2, config.d_model)
         self.residual_gate_norm = nn.LayerNorm(config.d_model)
         self.residual_delta_norm = nn.LayerNorm(config.d_model)
@@ -530,6 +535,7 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
         self.residual_gate_neg_scale_logit = nn.Parameter(torch.tensor(-1.0))
         self.residual_gate_deadzone_logit = nn.Parameter(torch.tensor(0.0))
         nn.init.constant_(self.residual_pool_gate.bias, 0.0)
+        nn.init.constant_(self.attn_dual_mix_gate.bias, 1.5)
 
         marginal_mean = torch.tensor([config.marginal_mean])
         self.marginal_beta = (1 - marginal_mean) / marginal_mean
@@ -753,9 +759,29 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
         max_hidden_states = torch.max(hidden_states, dim=1).values
         pool_gate = self.pool_gate(torch.cat([mean_hidden_states, max_hidden_states], dim=-1))
         base_pooled_hidden = pool_gate * mean_hidden_states + (1.0 - pool_gate) * max_hidden_states
+        std_hidden_states = torch.sqrt(torch.var(hidden_states, dim=1, unbiased=False) + 1e-6)
         attn_scores = self.attn_pool_score(hidden_states).squeeze(-1)
-        attn_weights = torch.softmax(attn_scores, dim=1).unsqueeze(-1)
-        attn_pooled_hidden = torch.sum(hidden_states * attn_weights, dim=1)
+        seq_positions = torch.linspace(
+            -1.0,
+            1.0,
+            hidden_states.shape[1],
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+        center_distance = torch.abs(seq_positions).unsqueeze(0)
+        center_bias_strength = 2.0 * torch.sigmoid(self.attn_center_bias_logit)
+        center_bias_power = 1.0 + 3.0 * torch.sigmoid(self.attn_center_power_logit)
+        attn_scores = attn_scores - center_bias_strength * torch.pow(center_distance, center_bias_power)
+        sharp_temperature = 0.6 + 0.8 * torch.sigmoid(self.attn_sharp_temp_logit)
+        smooth_temperature = 1.0 + 1.2 * torch.sigmoid(self.attn_smooth_temp_logit)
+        attn_sharp_weights = torch.softmax(attn_scores / sharp_temperature, dim=1).unsqueeze(-1)
+        attn_smooth_weights = torch.softmax(attn_scores / smooth_temperature, dim=1).unsqueeze(-1)
+        attn_sharp_pooled_hidden = torch.sum(hidden_states * attn_sharp_weights, dim=1)
+        attn_smooth_pooled_hidden = torch.sum(hidden_states * attn_smooth_weights, dim=1)
+        attn_mix_gate = torch.sigmoid(self.attn_dual_mix_gate(torch.cat([base_pooled_hidden, std_hidden_states], dim=-1)))
+        attn_pooled_hidden = (
+            attn_mix_gate * attn_sharp_pooled_hidden + (1.0 - attn_mix_gate) * attn_smooth_pooled_hidden
+        )
         residual_gate_logits = self.residual_pool_gate(torch.cat([base_pooled_hidden, attn_pooled_hidden], dim=-1))
         residual_gate_raw = torch.tanh(self.residual_gate_norm(residual_gate_logits))
         residual_gate_deadzone = 0.35 * torch.sigmoid(self.residual_gate_deadzone_logit)
