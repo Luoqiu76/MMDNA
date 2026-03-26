@@ -74,9 +74,9 @@ ORG_NAME = "exp005"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "interaction_base_competitive_gate_bimamba_20k_bs8_1kstep_fullvaltest_eval24"
+CASE_NAME = "adaptive_boundary_overlap_prior_tokenizer_bimamba_20k_bs8_1kstep_fullvaltest_eval24"
 MODEL_CONFIG_NAME = "gene_express_bimamba_MI_RNP"
-EXPERIMENT_NOTES = "将 exp004 当前最佳的带底座竞争式交互门控融合作为 exp005 的默认 backbone，后续围绕多模态分词与多模态 token 压缩继续推进"
+EXPERIMENT_NOTES = "在交互门控 backbone 上引入边界感知的自适应先验缩放：让多模态信号值与局部边界强度共同调节逐位 prior alpha，以支持可重叠软分词边界"
 
 STEP_BUDGET = 1000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -302,6 +302,23 @@ def smooth_max(tensor: torch.Tensor, window_size: int) -> torch.Tensor:
     return F.max_pool1d(tensor, kernel_size=window_size, stride=1, padding=(window_size - 1) // 2).squeeze(1)
 
 
+def adaptive_prior_gain(
+    prior_signal: torch.Tensor,
+    value_logit: torch.Tensor,
+    boundary_logit: torch.Tensor,
+    boundary_mix_logit: torch.Tensor,
+) -> torch.Tensor:
+    left = torch.cat([prior_signal[:, :1, :], prior_signal[:, :-1, :]], dim=1)
+    right = torch.cat([prior_signal[:, 1:, :], prior_signal[:, -1:, :]], dim=1)
+    boundary_strength = 0.5 * (prior_signal - left).abs() + 0.5 * (right - prior_signal).abs()
+    centered_signal = prior_signal - prior_signal.mean(dim=1, keepdim=True)
+    centered_boundary = boundary_strength - boundary_strength.mean(dim=1, keepdim=True)
+    signal_gate = torch.sigmoid(centered_signal * value_logit.view(1, 1, -1))
+    boundary_gate = torch.sigmoid(centered_boundary * boundary_logit.view(1, 1, -1))
+    boundary_mix = torch.sigmoid(boundary_mix_logit).view(1, 1, -1)
+    return 0.8 + 0.4 * ((1.0 - boundary_mix) * signal_gate + boundary_mix * boundary_gate)
+
+
 def gated_signal_fusion(
     seq_input_embeds: torch.Tensor,
     signal_input_embeds: torch.Tensor,
@@ -395,6 +412,10 @@ class ModelMaskLocal(CaduceusPreTrainedModel):
         signal_beta = [float(x) for x in config.prior_beta.split(",")]
         signal_beta = torch.tensor(signal_beta, dtype=torch.float32)
         self.signal_betas = nn.Parameter(signal_beta, requires_grad=config.dist_param_grad)
+        num_prior_channels = int(signal_beta.numel())
+        self.prior_value_logit = nn.Parameter(torch.zeros(num_prior_channels))
+        self.prior_boundary_logit = nn.Parameter(torch.zeros(num_prior_channels))
+        self.prior_boundary_mix_logit = nn.Parameter(torch.full((num_prior_channels,), -0.2))
         self.mask_output = nn.Linear(config.d_model, 2)
         self.post_init()
 
@@ -436,9 +457,17 @@ class ModelMaskLocal(CaduceusPreTrainedModel):
             prior_signal = signals[..., 2].unsqueeze(-1)
         else:
             prior_signal = signals
+        num_prior_channels = prior_signal.shape[-1]
+        prior_gain = adaptive_prior_gain(
+            prior_signal=prior_signal,
+            value_logit=self.prior_value_logit[:num_prior_channels],
+            boundary_logit=self.prior_boundary_logit[:num_prior_channels],
+            boundary_mix_logit=self.prior_boundary_mix_logit[:num_prior_channels],
+        )
         self.prior_dists = []
-        for i in range(prior_signal.shape[-1]):
+        for i in range(num_prior_channels):
             cur_alpha = (prior_signal[..., i] + self.config.beta_min) * self.config.prior_scale_factor
+            cur_alpha = cur_alpha * prior_gain[..., i]
             if self.config.max_pool_size > 0:
                 cur_alpha = smooth_max(cur_alpha, window_size=self.config.max_pool_size)
             distribution = dist.Beta(
@@ -550,6 +579,10 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
             signal_beta = [float(x) for x in config.prior_beta.split(",")]
             signal_beta = torch.tensor(signal_beta, dtype=torch.float32)
             self.signal_betas = nn.Parameter(signal_beta, requires_grad=config.dist_param_grad)
+            num_prior_channels = int(signal_beta.numel())
+            self.prior_value_logit = nn.Parameter(torch.zeros(num_prior_channels))
+            self.prior_boundary_logit = nn.Parameter(torch.zeros(num_prior_channels))
+            self.prior_boundary_mix_logit = nn.Parameter(torch.full((num_prior_channels,), -0.2))
             self.mask_output = nn.Linear(config.d_model, 2)
 
             if config.only_x_sig:
@@ -613,9 +646,17 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
             prior_signal = signals[..., 2].unsqueeze(-1)
         else:
             prior_signal = signals
+        num_prior_channels = prior_signal.shape[-1]
+        prior_gain = adaptive_prior_gain(
+            prior_signal=prior_signal,
+            value_logit=self.prior_value_logit[:num_prior_channels],
+            boundary_logit=self.prior_boundary_logit[:num_prior_channels],
+            boundary_mix_logit=self.prior_boundary_mix_logit[:num_prior_channels],
+        )
         self.prior_dists = []
-        for i in range(prior_signal.shape[-1]):
+        for i in range(num_prior_channels):
             cur_alpha = (prior_signal[..., i] + self.config.beta_min) * self.config.prior_scale_factor
+            cur_alpha = cur_alpha * prior_gain[..., i]
             if self.config.max_pool_size > 0:
                 cur_alpha = smooth_max(cur_alpha, window_size=self.config.max_pool_size)
             distribution = dist.Beta(
