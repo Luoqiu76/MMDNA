@@ -74,9 +74,9 @@ ORG_NAME = "exp004"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "normalized_interaction_gate_bimamba_20k_bs8_1kstep_fullvaltest_eval24"
+CASE_NAME = "interaction_base_competitive_gate_bimamba_20k_bs8_1kstep_fullvaltest_eval24"
 MODEL_CONFIG_NAME = "gene_express_bimamba_MI_RNP"
-EXPERIMENT_NOTES = "在 1000 step 预算下测试归一化交互门控融合：在双分支门控中为 seq*signal 交互分支加入 LayerNorm 与小初值全局缩放门，抑制交互幅度震荡并提升稳定性"
+EXPERIMENT_NOTES = "在 1000 step 预算下测试带底座的竞争式交互门控融合：signal 分支保留独立 sigmoid 门控，interaction 分支使用独立门控与分支 softmax 竞争门控的均值混合，以平衡稳定性与表达力"
 
 STEP_BUDGET = 1000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -319,8 +319,16 @@ def gated_signal_fusion(
         ],
         dim=-1,
     )
-    token_mix = torch.sigmoid(signal_gate_layer(gate_inputs))
-    token_signal_mix, token_interaction_mix = torch.chunk(token_mix, chunks=2, dim=-1)
+    token_mix_logits = signal_gate_layer(gate_inputs)
+    signal_mix_logits, interaction_mix_logits = torch.chunk(token_mix_logits, chunks=2, dim=-1)
+    token_signal_mix = torch.sigmoid(signal_mix_logits)
+
+    interaction_competition = torch.softmax(
+        torch.stack([signal_mix_logits, interaction_mix_logits], dim=-1),
+        dim=-1,
+    )[..., 1]
+    token_interaction_mix = 0.5 * torch.sigmoid(interaction_mix_logits) + 0.5 * interaction_competition
+
     signal_mix = global_signal_mix * token_signal_mix
     interaction_mix = global_interaction_mix * token_interaction_mix * global_interaction_scale
     interaction_term = interaction_norm(seq_input_embeds * signal_input_embeds)
