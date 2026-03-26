@@ -74,9 +74,9 @@ ORG_NAME = "exp003"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "stdstat_fused_pool_resgate_groupcenter_asym_deltaslope_bimamba_20k_3kstep"
+CASE_NAME = "centerbias_attnpool_stdstat_resgate_groupcenter_asym_deltaslope_bimamba_20k_3kstep"
 MODEL_CONFIG_NAME = "gene_express_bimamba_MI_RNP"
-EXPERIMENT_NOTES = "在 3000 step 预算下测试 pooled 表征中引入 std 统计分支：在 mean/max gate 输入中加入 std，并通过可学习强度投影注入 base pooled hidden，再接现有 residual gate"
+EXPERIMENT_NOTES = "在 3000 step 预算下测试 attention pooling 的可学习中心偏置：对离中心越远的 token 添加负偏置，偏置强度与幂次可学习，并融合到现有 std-fused pooled + residual gate 结构"
 
 STEP_BUDGET = 3000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -508,6 +508,8 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
         self.pool_std_proj = nn.Linear(config.d_model, config.d_model)
         self.pool_std_scale_logit = nn.Parameter(torch.tensor(-1.5))
         self.attn_pool_score = nn.Linear(config.d_model, 1)
+        self.attn_center_bias_logit = nn.Parameter(torch.tensor(-1.0))
+        self.attn_center_power_logit = nn.Parameter(torch.tensor(0.0))
         self.residual_pool_gate = nn.Linear(config.d_model * 2, config.d_model)
         self.residual_gate_norm = nn.LayerNorm(config.d_model)
         self.residual_delta_norm = nn.LayerNorm(config.d_model)
@@ -756,6 +758,18 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
         pool_std_scale = 0.05 + 0.95 * torch.sigmoid(self.pool_std_scale_logit)
         base_pooled_hidden = base_pooled_hidden + pool_std_scale * self.pool_std_proj(std_hidden_states)
         attn_scores = self.attn_pool_score(hidden_states).squeeze(-1)
+        seq_positions = torch.linspace(
+            -1.0,
+            1.0,
+            hidden_states.shape[1],
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+        center_distance = torch.abs(seq_positions).unsqueeze(0)
+        center_bias_strength = 2.0 * torch.sigmoid(self.attn_center_bias_logit)
+        center_bias_power = 1.0 + 3.0 * torch.sigmoid(self.attn_center_power_logit)
+        attn_center_bias = -center_bias_strength * torch.pow(center_distance, center_bias_power)
+        attn_scores = attn_scores + attn_center_bias
         attn_weights = torch.softmax(attn_scores, dim=1).unsqueeze(-1)
         attn_pooled_hidden = torch.sum(hidden_states * attn_weights, dim=1)
         residual_gate_logits = self.residual_pool_gate(torch.cat([base_pooled_hidden, attn_pooled_hidden], dim=-1))
