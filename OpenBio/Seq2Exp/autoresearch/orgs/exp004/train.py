@@ -74,9 +74,9 @@ ORG_NAME = "exp004"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "gated_signal_fusion_bimamba_20k_bs8_1kstep_fullvaltest_eval24"
+CASE_NAME = "adaptive_token_channel_gate_bimamba_20k_bs8_1kstep_fullvaltest_eval24"
 MODEL_CONFIG_NAME = "gene_express_bimamba_MI_RNP"
-EXPERIMENT_NOTES = "在 1000 step 预算下测试可学习通道门控的序列-信号融合（seq + sigmoid(gate)*signal），其余设置与 baseline 一致"
+EXPERIMENT_NOTES = "在 1000 step 预算下测试全局通道门控与token自适应门控结合的序列-信号融合（seq + sigmoid(global)*sigmoid(token)*signal），其余设置与上一轮一致"
 
 STEP_BUDGET = 1000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -299,9 +299,14 @@ def gated_signal_fusion(
     seq_input_embeds: torch.Tensor,
     signal_input_embeds: torch.Tensor,
     signal_mix_logit: torch.Tensor,
+    signal_gate_layer: nn.Linear,
 ) -> torch.Tensor:
-    mix = torch.sigmoid(signal_mix_logit).view(1, 1, -1)
-    mix = mix.to(device=seq_input_embeds.device, dtype=seq_input_embeds.dtype)
+    global_mix = torch.sigmoid(signal_mix_logit).view(1, 1, -1)
+    global_mix = global_mix.to(device=seq_input_embeds.device, dtype=seq_input_embeds.dtype)
+    token_mix = torch.sigmoid(
+        signal_gate_layer(torch.cat([seq_input_embeds, signal_input_embeds], dim=-1))
+    )
+    mix = global_mix * token_mix
     return seq_input_embeds + signal_input_embeds * mix
 
 
@@ -341,6 +346,7 @@ class ModelMaskLocal(CaduceusPreTrainedModel):
         if config.interact == "concat":
             self.signal_input_layer = nn.Linear(config.signal_size, config.d_model)
             self.signal_mix_logit = nn.Parameter(torch.zeros(config.d_model))
+            self.signal_gate_layer = nn.Linear(config.d_model * 2, config.d_model)
 
         gen_config = copy.deepcopy(config)
         gen_config.n_layer = config.gen_n_layer
@@ -422,7 +428,12 @@ class ModelMaskLocal(CaduceusPreTrainedModel):
         if self.config.interact == "concat":
             signals = signals[..., : self.config.signal_size]
             signal_input_embeds = self.signal_input_layer(signals)
-            fused_embeds = gated_signal_fusion(seq_input_embeds, signal_input_embeds, self.signal_mix_logit)
+            fused_embeds = gated_signal_fusion(
+                seq_input_embeds,
+                signal_input_embeds,
+                self.signal_mix_logit,
+                self.signal_gate_layer,
+            )
             if self.config.gen_signal:
                 inputs_embeds = fused_embeds
 
@@ -472,6 +483,7 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
         if config.interact == "concat":
             self.signal_input_layer = nn.Linear(config.signal_size, config.d_model)
             self.signal_mix_logit = nn.Parameter(torch.zeros(config.d_model))
+            self.signal_gate_layer = nn.Linear(config.d_model * 2, config.d_model)
 
         if config.pos_enc:
             self.pos_emb = nn.Parameter(torch.zeros(1, config.seq_range, config.d_model))
@@ -620,7 +632,12 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
         if self.config.interact == "concat":
             signals = signals[..., : self.config.signal_size]
             signal_input_embeds = self.signal_input_layer(signals)
-            fused_embeds = gated_signal_fusion(seq_input_embeds, signal_input_embeds, self.signal_mix_logit)
+            fused_embeds = gated_signal_fusion(
+                seq_input_embeds,
+                signal_input_embeds,
+                self.signal_mix_logit,
+                self.signal_gate_layer,
+            )
             inputs_embeds_enc = fused_embeds
             if self.config.gen_signal or self.config.enc_prd_ps:
                 inputs_embeds = fused_embeds
