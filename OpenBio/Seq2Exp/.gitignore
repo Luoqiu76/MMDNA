@@ -3,7 +3,9 @@ outputs/
 pretrained/
 wandb/
 autoresearch/loop_runs/
+autoresearch/eval_runs/
 autoresearch/orgs/*/run.log
+autoresearch/orgs/*/run_*.log
 
 # Python caches
 __pycache__/
