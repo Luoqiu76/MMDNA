@@ -74,9 +74,9 @@ ORG_NAME = "exp003"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "groupcenter_groupwise_asym_deltaslope_signedscale_deadzone_resgate_normtemp_pool_bimamba_20k_3kstep"
+CASE_NAME = "stdstat_fused_pool_resgate_groupcenter_asym_deltaslope_bimamba_20k_3kstep"
 MODEL_CONFIG_NAME = "gene_express_bimamba_MI_RNP"
-EXPERIMENT_NOTES = "在 3000 step 预算下测试 deadzone signed gate 中按组零均值中心化的正负分离 residual-delta 线性斜率（group-centered group-wise asymmetric delta slopes）+残差LayerNorm温度缩放"
+EXPERIMENT_NOTES = "在 3000 step 预算下测试 pooled 表征中引入 std 统计分支：在 mean/max gate 输入中加入 std，并通过可学习强度投影注入 base pooled hidden，再接现有 residual gate"
 
 STEP_BUDGET = 3000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -504,10 +504,9 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
             nn.ReLU(),
             nn.Linear(config.d_model, 1),
         )
-        self.pool_gate = nn.Sequential(
-            nn.Linear(config.d_model * 2, config.d_model),
-            nn.Sigmoid(),
-        )
+        self.pool_gate = nn.Sequential(nn.Linear(config.d_model * 3, config.d_model), nn.Sigmoid())
+        self.pool_std_proj = nn.Linear(config.d_model, config.d_model)
+        self.pool_std_scale_logit = nn.Parameter(torch.tensor(-1.5))
         self.attn_pool_score = nn.Linear(config.d_model, 1)
         self.residual_pool_gate = nn.Linear(config.d_model * 2, config.d_model)
         self.residual_gate_norm = nn.LayerNorm(config.d_model)
@@ -751,8 +750,11 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
 
         mean_hidden_states = torch.mean(hidden_states, dim=1)
         max_hidden_states = torch.max(hidden_states, dim=1).values
-        pool_gate = self.pool_gate(torch.cat([mean_hidden_states, max_hidden_states], dim=-1))
+        std_hidden_states = torch.sqrt(torch.var(hidden_states, dim=1, unbiased=False) + 1e-6)
+        pool_gate = self.pool_gate(torch.cat([mean_hidden_states, max_hidden_states, std_hidden_states], dim=-1))
         base_pooled_hidden = pool_gate * mean_hidden_states + (1.0 - pool_gate) * max_hidden_states
+        pool_std_scale = 0.05 + 0.95 * torch.sigmoid(self.pool_std_scale_logit)
+        base_pooled_hidden = base_pooled_hidden + pool_std_scale * self.pool_std_proj(std_hidden_states)
         attn_scores = self.attn_pool_score(hidden_states).squeeze(-1)
         attn_weights = torch.softmax(attn_scores, dim=1).unsqueeze(-1)
         attn_pooled_hidden = torch.sum(hidden_states * attn_weights, dim=1)
