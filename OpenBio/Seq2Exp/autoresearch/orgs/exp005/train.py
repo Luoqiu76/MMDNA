@@ -74,9 +74,9 @@ ORG_NAME = "exp005"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "adaptive_tail_discrete_confidence_clip_overlap_prior_tokenizer_bimamba_20k_bs8_1kstep_fullvaltest_eval24"
+CASE_NAME = "adaptive_resolution_aware_tail_discrete_clip_overlap_prior_tokenizer_bimamba_20k_bs8_1kstep_fullvaltest_eval24"
 MODEL_CONFIG_NAME = "gene_express_bimamba_MI_RNP"
-EXPERIMENT_NOTES = "在 round23 峰值对齐稀疏 overlap 主干上加入低置信低峰值尾部的离散触发阈值裁剪，仅在尾部噪声位点抬高 overlap 激活阈值，避免全位点连续裁剪带来的过抑制"
+EXPERIMENT_NOTES = "在 round32 离散尾部裁剪主干上加入分辨率感知离散触发：仅在短长边界分歧的低置信尾部位点按主导分辨率调整阈值抬升强度，减少对细粒度有效边界的误抑制"
 
 STEP_BUDGET = 1000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -331,6 +331,7 @@ def adaptive_prior_gain(
     overlap_peak_enhance_logit: torch.Tensor,
     overlap_threshold_logit: torch.Tensor,
     overlap_tail_clip_logit: torch.Tensor,
+    overlap_resolution_tail_logit: torch.Tensor,
 ) -> torch.Tensor:
     short_boundary = boundary_strength(prior_signal)
     long_boundary = boundary_strength(smooth_avg(prior_signal, window_size=17))
@@ -372,7 +373,13 @@ def adaptive_prior_gain(
     tail_noise_gate = ste_binary_gate(torch.sigmoid((0.25 - boundary_salience) * 14.0))
     tail_sparse_gate = tail_confidence_gate * tail_peak_gate * tail_noise_gate
     tail_clip_strength = 0.12 * torch.sigmoid(overlap_tail_clip_logit).view(1, 1, -1)
+    resolution_conflict_gate = ste_binary_gate(torch.sigmoid((boundary_disagreement - 0.20) * 12.0))
+    short_dominant_gate = ste_binary_gate(torch.sigmoid((centered_short_boundary - centered_long_boundary) * 10.0))
+    long_dominant_gate = 1.0 - short_dominant_gate
+    resolution_tail_strength = 0.08 * torch.sigmoid(overlap_resolution_tail_logit).view(1, 1, -1)
+    resolution_tail_multiplier = 1.0 + 0.6 * long_dominant_gate + 0.2 * short_dominant_gate
     overlap_threshold = overlap_threshold + tail_clip_strength * tail_sparse_gate
+    overlap_threshold = overlap_threshold + resolution_tail_strength * tail_sparse_gate * resolution_conflict_gate * resolution_tail_multiplier
 
     overlap_confidence_bias = torch.sigmoid(overlap_confidence_logit).view(1, 1, -1)
     overlap_activation = torch.sigmoid((overlap_confidence - overlap_threshold) * (4.0 + 4.0 * overlap_confidence_bias))
@@ -487,6 +494,7 @@ class ModelMaskLocal(CaduceusPreTrainedModel):
         self.prior_overlap_peak_enhance_logit = nn.Parameter(torch.full((num_prior_channels,), -0.8))
         self.prior_overlap_threshold_logit = nn.Parameter(torch.full((num_prior_channels,), -0.6))
         self.prior_overlap_tail_clip_logit = nn.Parameter(torch.full((num_prior_channels,), -0.8))
+        self.prior_overlap_resolution_tail_logit = nn.Parameter(torch.full((num_prior_channels,), -0.9))
         self.mask_output = nn.Linear(config.d_model, 2)
         self.post_init()
 
@@ -542,6 +550,7 @@ class ModelMaskLocal(CaduceusPreTrainedModel):
             overlap_peak_enhance_logit=self.prior_overlap_peak_enhance_logit[:num_prior_channels],
             overlap_threshold_logit=self.prior_overlap_threshold_logit[:num_prior_channels],
             overlap_tail_clip_logit=self.prior_overlap_tail_clip_logit[:num_prior_channels],
+            overlap_resolution_tail_logit=self.prior_overlap_resolution_tail_logit[:num_prior_channels],
         )
         self.prior_dists = []
         for i in range(num_prior_channels):
@@ -670,6 +679,7 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
             self.prior_overlap_peak_enhance_logit = nn.Parameter(torch.full((num_prior_channels,), -0.8))
             self.prior_overlap_threshold_logit = nn.Parameter(torch.full((num_prior_channels,), -0.6))
             self.prior_overlap_tail_clip_logit = nn.Parameter(torch.full((num_prior_channels,), -0.8))
+            self.prior_overlap_resolution_tail_logit = nn.Parameter(torch.full((num_prior_channels,), -0.9))
             self.mask_output = nn.Linear(config.d_model, 2)
 
             if config.only_x_sig:
@@ -747,6 +757,7 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
             overlap_peak_enhance_logit=self.prior_overlap_peak_enhance_logit[:num_prior_channels],
             overlap_threshold_logit=self.prior_overlap_threshold_logit[:num_prior_channels],
             overlap_tail_clip_logit=self.prior_overlap_tail_clip_logit[:num_prior_channels],
+            overlap_resolution_tail_logit=self.prior_overlap_resolution_tail_logit[:num_prior_channels],
         )
         self.prior_dists = []
         for i in range(num_prior_channels):
