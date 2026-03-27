@@ -74,9 +74,9 @@ ORG_NAME = "exp006"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "exp005_best_baseline_bimamba_20k_bs8_1kstep_fullvaltest_eval24"
+CASE_NAME = "exp006_boundary_aligned_multires_token_group_router_ms33_129_1kstep_fullvaltest_eval24"
 MODEL_CONFIG_NAME = "gene_express_bimamba_MI_RNP"
-EXPERIMENT_NOTES = "将 exp005 当前最好模型作为 exp006 的数值 baseline；后续设计应明确转向显式多模态分词与 token 表征融合，而不是继续沿用 distribution + 学习 mask + 过滤词的旧范式"
+EXPERIMENT_NOTES = "新增边界对齐的多分辨率 token group 路由：用多模态信号构造 short/long/global proposal 权重，并将路由上下文回注到 bp 表征，以显式推进 token proposal/merge-split/fusion"
 
 STEP_BUDGET = 1000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -430,6 +430,74 @@ def gated_signal_fusion(
     return seq_input_embeds + signal_input_embeds * signal_mix + interaction_term * interaction_mix
 
 
+class MultiResolutionTokenRouter(nn.Module):
+    def __init__(self, d_model: int, short_window: int = 33, long_window: int = 129):
+        super().__init__()
+        self.short_window = short_window
+        self.long_window = long_window
+        self.route_mlp = nn.Sequential(
+            nn.Linear(d_model * 2 + 4, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, 3),
+        )
+        self.context_proj = nn.Linear(d_model, d_model)
+        self.delta_mlp = nn.Sequential(
+            nn.Linear(d_model * 4, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model),
+        )
+        self.delta_norm = nn.LayerNorm(d_model)
+        self.delta_scale_logit = nn.Parameter(torch.full((d_model,), -1.0))
+        self.boundary_sharpness = nn.Parameter(torch.tensor(4.0))
+
+    def forward(
+        self,
+        fused_embeds: torch.Tensor,
+        signal_embeds: torch.Tensor,
+        signals: torch.Tensor,
+    ) -> torch.Tensor:
+        signal_mean = signals.mean(dim=-1, keepdim=True)
+        signal_peak = signals.amax(dim=-1, keepdim=True)
+        signal_boundary = boundary_strength(signals).mean(dim=-1, keepdim=True)
+        coarse_signal = smooth_avg(signal_mean, window_size=self.long_window)
+        signal_contrast = torch.abs(signal_mean - coarse_signal)
+
+        short_tokens = smooth_avg(fused_embeds, window_size=self.short_window)
+        long_tokens = smooth_avg(fused_embeds, window_size=self.long_window)
+        global_tokens = fused_embeds.mean(dim=1, keepdim=True).expand_as(fused_embeds)
+
+        centered_boundary = signal_boundary - smooth_avg(signal_boundary, window_size=self.long_window)
+        boundary_sharpness = torch.clamp(self.boundary_sharpness, min=1.0)
+        boundary_gate = torch.sigmoid(centered_boundary * boundary_sharpness)
+        short_context = short_tokens * (0.7 + 0.6 * boundary_gate)
+        long_context = long_tokens * (1.0 - 0.3 * boundary_gate)
+
+        route_inputs = torch.cat(
+            [fused_embeds, signal_embeds, signal_mean, signal_peak, signal_boundary, signal_contrast],
+            dim=-1,
+        )
+        route_weights = torch.softmax(self.route_mlp(route_inputs), dim=-1)
+        routed_context = (
+            route_weights[..., 0:1] * short_context
+            + route_weights[..., 1:2] * long_context
+            + route_weights[..., 2:3] * global_tokens
+        )
+        routed_context = self.context_proj(routed_context)
+
+        delta_inputs = torch.cat(
+            [
+                fused_embeds,
+                routed_context,
+                fused_embeds - routed_context,
+                fused_embeds * routed_context,
+            ],
+            dim=-1,
+        )
+        delta = self.delta_norm(self.delta_mlp(delta_inputs))
+        delta_scale = torch.sigmoid(self.delta_scale_logit).view(1, 1, -1)
+        return fused_embeds + delta_scale * delta
+
+
 def beta_fn(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return torch.exp(torch.lgamma(a) + torch.lgamma(b) - torch.lgamma(a + b))
 
@@ -641,6 +709,11 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
             self.signal_gate_layer = nn.Linear(config.d_model * 4, config.d_model * 2)
             self.signal_interaction_norm = nn.LayerNorm(config.d_model)
             self.signal_interaction_scale_logit = nn.Parameter(torch.full((config.d_model,), -2.5))
+            self.multires_token_router = MultiResolutionTokenRouter(
+                d_model=config.d_model,
+                short_window=33,
+                long_window=129,
+            )
 
         if config.pos_enc:
             self.pos_emb = nn.Parameter(torch.zeros(1, config.seq_range, config.d_model))
@@ -826,9 +899,14 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
                 self.signal_interaction_norm,
                 self.signal_interaction_scale_logit,
             )
-            inputs_embeds_enc = fused_embeds
+            tokenized_fused_embeds = self.multires_token_router(
+                fused_embeds=fused_embeds,
+                signal_embeds=signal_input_embeds,
+                signals=signals,
+            )
+            inputs_embeds_enc = tokenized_fused_embeds
             if self.config.gen_signal or self.config.enc_prd_ps:
-                inputs_embeds = fused_embeds
+                inputs_embeds = tokenized_fused_embeds
 
         if self.config.use_bio_mask:
             mask = bio_mask[..., 1]
