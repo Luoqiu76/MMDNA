@@ -100,6 +100,18 @@ WORKTREE_NOTES="${WORKTREE_DIR}/${ORG_REL}/notes.md"
 WORKTREE_PROGRAM="${WORKTREE_DIR}/${ORG_REL}/program.md"
 WORKTREE_TRAIN="${WORKTREE_DIR}/${ORG_REL}/train.py"
 
+SPECIAL_PROMPT_NOTE=""
+if [[ "$ORG" == "exp007" ]]; then
+  SPECIAL_PROMPT_NOTE="$(cat <<'EOF'
+
+exp007 特殊规则：
+- `train.py` 一次实验会顺序完整跑两个细胞系：先 `GM12878`，再 `K562`。
+- `results.tsv` 只会追加一行聚合结果；`val_mse / test_mse / test_mae / test_pearson` 默认是两个细胞系对应指标的算术平均。
+- 单细胞明细应写进各自的运行子目录和 `experiment_summary.json`，不要把 exp007 改回单细胞版本。
+EOF
+)"
+fi
+
 
 # ==== 前置检查 ====
 if [[ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]]; then
@@ -292,6 +304,8 @@ build_prompt() {
 
 训练命令固定为：
 cd OpenBio/Seq2Exp/autoresearch/orgs/${ORG} && python train.py > run.log 2>&1
+
+${SPECIAL_PROMPT_NOTE}
 
 检查结果时可用：
 - grep "status=" run.log
