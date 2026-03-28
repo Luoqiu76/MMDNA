@@ -263,14 +263,17 @@ sync_runtime_files_from_worktree() {
 
 # ==== GPU 选择 ====
 pick_gpus() {
-  python - "$1" <<'PY'
+  python - "$1" "$ORG" <<'PY'
 import csv
 import subprocess
 import sys
 
 required_count = int(sys.argv[1])
+org = sys.argv[2]
 forbidden = {"2", "5", "6"}
 preferred_order = ["1", "4", "7", "0", "3"]
+if org == "exp008":
+    preferred_order = ["7", "3", "1", "4", "0"]
 allowed = set(preferred_order)
 
 gpu_cmd = [
