@@ -75,9 +75,9 @@ ORG_NAME = "exp008"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "anchor_dualcell_sequential_20k_bs8_2kstep_sched50k_fullvaltest_eval24"
+CASE_NAME = "hierarchical_boundary_fusion_dualcell_sequential_20k_bs8_2kstep_sched50k_fullvaltest_eval24"
 MODEL_CONFIG_NAME = "mm_tokenize_0323_family"
-EXPERIMENT_NOTES = "exp008 当前默认研究模型为 PromoterDistalBudgetedAnchorModel；一次实验会按固定顺序在单张 GPU 上依次完整跑 GM12878 与 K562 两个细胞系；训练预算是每个细胞系 2000 step，但 scheduler 的 t_initial 与 warmup_t 仍按 50000 step 设计（t_initial=45000, warmup_t=5000）；默认 val_check_interval=200；dual-cell gate 的 baseline 数值改为 2026-03-28 导入的仓库原始 5k step 双细胞结果；results.tsv 主列写双细胞最差值，不做算术平均；只有两个细胞各自都优于各自 baseline 才算真正过线"
+EXPERIMENT_NOTES = "exp008 本轮实验模型为 HierarchicalMultiResSignalChunkerModel：在 token proposal 边界建模中融合局部边界分支与 cross-attn 全局边界分支，并把 boundary_downsample 调为 64 以提高全局边界分辨率；一次实验会按固定顺序在单张 GPU 上依次完整跑 GM12878 与 K562 两个细胞系；训练预算是每个细胞系 2000 step，但 scheduler 的 t_initial 与 warmup_t 仍按 50000 step 设计（t_initial=45000, warmup_t=5000）；默认 val_check_interval=200；dual-cell gate 的 baseline 数值改为 2026-03-28 导入的仓库原始 5k step 双细胞结果；results.tsv 主列写双细胞最差值，不做算术平均；只有两个细胞各自都优于各自 baseline 才算真正过线"
 
 STEP_BUDGET = 2000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -130,10 +130,11 @@ BASE_OVERRIDES_TEMPLATE = [
 
 MODEL_OVERRIDES = [
     "task=mm_tokenize_0323_gene_pred",
-    "model._name_=PromoterDistalBudgetedAnchorModel",
+    "model._name_=HierarchicalMultiResSignalChunkerModel",
     "model.config.seq_range=20000",
     "model.pre_token_backbone.config.n_layer=4",
     "model.post_token_backbone.config.n_layer=2",
+    "model.boundary_downsample=64",
 ]
 
 # ==== 研究方向约束 ====
