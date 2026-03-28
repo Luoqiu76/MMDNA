@@ -74,9 +74,9 @@ ORG_NAME = "exp007"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "anchor_dualcell_baseline_20k_bs8_1kstep_fullvaltest_eval24"
+CASE_NAME = "budgeted_signal_token_allocator_dualcell_20k_bs8_1kstep_fullvaltest_eval24"
 MODEL_CONFIG_NAME = "mm_tokenize_0323_family"
-EXPERIMENT_NOTES = "exp007 默认基线切换为 PromoterDistalBudgetedAnchorModel；一次实验必须顺序完整跑 GM12878 与 K562 两个细胞系；results.tsv 只写一行聚合结果，核心指标按两个细胞系的算术平均比较"
+EXPERIMENT_NOTES = "尝试 BudgetedSignalTokenAllocatorModel：在多分辨率 span 上显式学习 promoter/distal token allocation 权重，强调多模态驱动的 token 预算分配；一次实验顺序完整跑 GM12878 与 K562，results.tsv 只写一行聚合结果并按双细胞算术平均比较"
 
 STEP_BUDGET = 1000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -108,7 +108,7 @@ BASE_OVERRIDES_TEMPLATE = [
 
 MODEL_OVERRIDES = [
     "task=mm_tokenize_0323_gene_pred",
-    "model._name_=PromoterDistalBudgetedAnchorModel",
+    "model._name_=BudgetedSignalTokenAllocatorModel",
     "model.config.seq_range=20000",
     "model.pre_token_backbone.config.n_layer=4",
     "model.post_token_backbone.config.n_layer=2",
