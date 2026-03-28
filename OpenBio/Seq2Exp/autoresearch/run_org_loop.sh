@@ -100,9 +100,25 @@ WORKTREE_NOTES="${WORKTREE_DIR}/${ORG_REL}/notes.md"
 WORKTREE_PROGRAM="${WORKTREE_DIR}/${ORG_REL}/program.md"
 WORKTREE_TRAIN="${WORKTREE_DIR}/${ORG_REL}/train.py"
 
+SPECIAL_PROMPT_NOTE=""
+if [[ "$ORG" == "exp007" ]]; then
+  SPECIAL_PROMPT_NOTE="$(cat <<'EOF'
+
+exp007 特殊规则：
+- `train.py` 一次实验会并行完整跑两个细胞系：`GM12878` 与 `K562` 各自占用一张 GPU。
+- `results.tsv` 只会追加一行双细胞汇总结果，但不做算术平均。
+- `val_mse / test_mse / test_mae` 写两个细胞中的较大值，`test_pearson` 写两个细胞中的较小值。
+- 真正 keep 规则不是“平均变好”，而是 `GM12878` 与 `K562` 各自都要同时优于各自 baseline。
+- `results.tsv` 会额外写 `gm12878_*`、`k562_*`、`dualcell_gate_*` 字段；外层脚本会按这些字段判定 keep / discard。
+- 当前默认比较预算是每个细胞系 `5000 step`，默认 `val_check_interval=200`。
+- 单细胞明细应写进各自的运行子目录和 `experiment_summary.json`，不要把 exp007 改回单细胞版本。
+EOF
+)"
+fi
+
 
 # ==== 前置检查 ====
-if [[ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]]; then
+if [[ -n "$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no)" ]]; then
   echo "错误：仓库当前有未提交修改。"
   echo "请先提交或清理当前工作区，再启动自动循环。"
   exit 1
@@ -142,35 +158,53 @@ print(max(len(rows) - 1, 0))
 PY
 }
 
-best_test_mse() {
-  python - "$1" <<'PY'
+best_row_json() {
+  python - "$1" "$ORG" <<'PY'
 import csv
+import json
 import math
 import pathlib
 import sys
 
 path = pathlib.Path(sys.argv[1])
+org = sys.argv[2]
 if not path.exists():
-    print("N/A")
+    print("{}")
     raise SystemExit
 
-best = None
+best_row = None
+best_key = None
 with path.open("r", encoding="utf-8", newline="") as f:
     reader = csv.DictReader(f, delimiter="\t")
     for row in reader:
         if row.get("status") != "ok":
             continue
-        raw = row.get("test_mse", "")
-        try:
-            value = float(raw)
-        except (TypeError, ValueError):
-            continue
-        if math.isnan(value):
-            continue
-        if best is None or value < best:
-            best = value
+        if org == "exp007":
+            if str(row.get("dualcell_gate_pass", "")).lower() != "true":
+                continue
+            try:
+                mse_ratio = float(row.get("dualcell_worst_mse_ratio", "nan"))
+                mae_ratio = float(row.get("dualcell_worst_mae_ratio", "nan"))
+                pearson_ratio = float(row.get("dualcell_worst_pearson_ratio", "nan"))
+            except ValueError:
+                continue
+            if any(math.isnan(v) for v in (mse_ratio, mae_ratio, pearson_ratio)):
+                continue
+            key = (mse_ratio, mae_ratio, -pearson_ratio)
+        else:
+            raw = row.get("test_mse", "")
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if math.isnan(value):
+                continue
+            key = (value,)
+        if best_key is None or key < best_key:
+            best_key = key
+            best_row = row
 
-print("N/A" if best is None else f"{best:.12f}")
+print(json.dumps(best_row or {}, ensure_ascii=False))
 PY
 }
 
@@ -193,6 +227,29 @@ print(json.dumps(reader[-1] if reader else {}, ensure_ascii=False))
 PY
 }
 
+best_row_display() {
+  python - "$1" "$ORG" <<'PY'
+import json
+import sys
+
+row = json.loads(sys.argv[1])
+org = sys.argv[2]
+if not row:
+    print("N/A")
+    raise SystemExit
+if org == "exp007":
+    print(
+        "gate_pass=true,worst_mse_ratio={:.6f},worst_mae_ratio={:.6f},worst_pearson_ratio={:.6f}".format(
+            float(row["dualcell_worst_mse_ratio"]),
+            float(row["dualcell_worst_mae_ratio"]),
+            float(row["dualcell_worst_pearson_ratio"]),
+        )
+    )
+else:
+    print(row.get("test_mse", "N/A"))
+PY
+}
+
 sync_runtime_files_into_worktree() {
   cp "$LOOP_RESULTS" "$WORKTREE_RESULTS"
   cp "$LOOP_NOTES" "$WORKTREE_NOTES"
@@ -205,23 +262,25 @@ sync_runtime_files_from_worktree() {
 
 
 # ==== GPU 选择 ====
-pick_gpu() {
-  python - <<'PY'
+pick_gpus() {
+  python - "$1" <<'PY'
 import csv
 import subprocess
 import sys
 
+required_count = int(sys.argv[1])
 forbidden = {"2", "5", "6"}
-allowed = {"0", "1", "3", "4", "7"}
+preferred_order = ["1", "4", "7", "0", "3"]
+allowed = set(preferred_order)
 
 gpu_cmd = [
     "nvidia-smi",
-    "--query-gpu=index,memory.used,utilization.gpu",
+    "--query-gpu=index,uuid,memory.used,utilization.gpu",
     "--format=csv,noheader,nounits",
 ]
 proc_cmd = [
     "nvidia-smi",
-    "--query-compute-apps=gpu_bus_id,pid",
+    "--query-compute-apps=gpu_uuid,pid",
     "--format=csv,noheader,nounits",
 ]
 
@@ -231,30 +290,54 @@ except subprocess.CalledProcessError:
     print("")
     raise SystemExit
 
-busy_indices = set()
+busy_uuids = set()
 try:
     proc_out = subprocess.check_output(proc_cmd, text=True, stderr=subprocess.DEVNULL)
-    # 这里只区分“有无 compute 进程”，不再反查 bus_id -> index，后续用显存/利用率兜底
-    has_any_proc = bool(proc_out.strip())
 except subprocess.CalledProcessError:
-    has_any_proc = False
+    proc_out = ""
 
-candidates = []
+reader = csv.reader(line for line in proc_out.splitlines() if line.strip())
+for row in reader:
+    if not row:
+        continue
+    busy_uuids.add(row[0].strip())
+
+inventory = {}
+uuid_to_index = {}
 reader = csv.reader(line for line in gpu_out.splitlines() if line.strip())
 for row in reader:
     idx = row[0].strip()
-    mem = float(row[1].strip())
-    util = float(row[2].strip())
+    uuid = row[1].strip()
+    mem = float(row[2].strip())
+    util = float(row[3].strip())
     if idx in forbidden or idx not in allowed:
         continue
-    candidates.append((idx, mem, util))
+    inventory[idx] = {
+        "mem": mem,
+        "util": util,
+        "busy": uuid in busy_uuids,
+    }
+    uuid_to_index[uuid] = idx
 
-for idx, mem, util in candidates:
-    if mem <= 512 and util <= 10:
-        print(idx)
-        raise SystemExit
+selected = []
+for idx in preferred_order:
+    info = inventory.get(idx)
+    if info is None:
+        continue
+    if info["busy"]:
+        continue
+    if info["mem"] > 512:
+        continue
+    if info["util"] > 10:
+        continue
+    selected.append(idx)
+    if len(selected) >= required_count:
+        break
 
-print("")
+if len(selected) < required_count:
+    print("")
+else:
+    print(",".join(selected))
 PY
 }
 
@@ -292,6 +375,8 @@ build_prompt() {
 
 训练命令固定为：
 cd OpenBio/Seq2Exp/autoresearch/orgs/${ORG} && python train.py > run.log 2>&1
+
+${SPECIAL_PROMPT_NOTE}
 
 检查结果时可用：
 - grep "status=" run.log
@@ -347,9 +432,14 @@ while true; do
     break
   fi
 
-  GPU_INDEX="$(pick_gpu)"
-  if [[ -z "$GPU_INDEX" ]]; then
-    echo "[${ORG}/${TAG}] 当前没有健康空闲 GPU（禁用 2/5/6）。60 秒后重试。" | tee -a "$TIMING_LOG"
+  REQUIRED_GPU_COUNT=1
+  if [[ "$ORG" == "exp007" ]]; then
+    REQUIRED_GPU_COUNT=2
+  fi
+
+  GPU_LIST="$(pick_gpus "$REQUIRED_GPU_COUNT")"
+  if [[ -z "$GPU_LIST" ]]; then
+    echo "[${ORG}/${TAG}] 当前没有足够的健康空闲 GPU（需要 ${REQUIRED_GPU_COUNT} 张，禁用 2/5/6）。60 秒后重试。" | tee -a "$TIMING_LOG"
     sleep 60
     continue
   fi
@@ -358,12 +448,13 @@ while true; do
   ITER_START="$(date +%s)"
   PRE_HEAD="$(git -C "$WORKTREE_DIR" rev-parse HEAD)"
   PRE_ROWS="$(data_row_count "$LOOP_RESULTS")"
-  BEST_BEFORE="$(best_test_mse "$LOOP_RESULTS")"
+  BEST_BEFORE_JSON="$(best_row_json "$LOOP_RESULTS")"
+  BEST_BEFORE="$(best_row_display "$BEST_BEFORE_JSON")"
   REMAINING_MIN=$(( (MAX_SECONDS - ELAPSED_TOTAL) / 60 ))
 
   sync_runtime_files_into_worktree
 
-  echo "[${ORG}/${TAG}] iter=${ITER} start=$(date -Iseconds) remaining=${REMAINING_MIN}min gpu=${GPU_INDEX} best_before=${BEST_BEFORE}" | tee -a "$TIMING_LOG"
+  echo "[${ORG}/${TAG}] iter=${ITER} start=$(date -Iseconds) remaining=${REMAINING_MIN}min gpus=${GPU_LIST} best_before=${BEST_BEFORE}" | tee -a "$TIMING_LOG"
 
   PROMPT="$(build_prompt "$ITER")"
 
@@ -379,7 +470,7 @@ while true; do
       -o "$LAST_MESSAGE"
       "$PROMPT"
     )
-    CUDA_VISIBLE_DEVICES="$GPU_INDEX" "${CMD[@]}"
+    CUDA_VISIBLE_DEVICES="$GPU_LIST" "${CMD[@]}"
   ) 2>&1 | tee -a "$OUTPUT_LOG" || true
 
   POST_HEAD="$(git -C "$WORKTREE_DIR" rev-parse HEAD)"
@@ -394,6 +485,7 @@ while true; do
   LATEST_TEST_MSE="N/A"
   LATEST_TEST_MAE="N/A"
   LATEST_TEST_PEARSON="N/A"
+  LATEST_GATE_PASS="n/a"
 
   if [[ "$POST_ROWS" -gt "$PRE_ROWS" ]]; then
     mapfile -t PARSED < <(
@@ -407,6 +499,7 @@ print(row.get("status", ""))
 print(row.get("test_mse", ""))
 print(row.get("test_mae", ""))
 print(row.get("test_pearson", ""))
+print(row.get("dualcell_gate_pass", ""))
 PY
     )
     LATEST_CASE="${PARSED[0]}"
@@ -414,8 +507,61 @@ PY
     LATEST_TEST_MSE="${PARSED[2]:-N/A}"
     LATEST_TEST_MAE="${PARSED[3]:-N/A}"
     LATEST_TEST_PEARSON="${PARSED[4]:-N/A}"
+    LATEST_GATE_PASS="${PARSED[5]:-n/a}"
 
-    if [[ "$LATEST_STATUS" == "ok" && -n "$LATEST_TEST_MSE" ]]; then
+    if [[ "$ORG" == "exp007" ]]; then
+      DECISION="$(python - <<'PY' "$LATEST_JSON" "$BEST_BEFORE_JSON"
+import json
+import math
+import sys
+
+latest = json.loads(sys.argv[1])
+best = json.loads(sys.argv[2])
+
+if latest.get("status") != "ok":
+    print("crash")
+    raise SystemExit
+
+if str(latest.get("dualcell_gate_pass", "")).lower() != "true":
+    print("discard")
+    raise SystemExit
+
+try:
+    latest_key = (
+        float(latest["dualcell_worst_mse_ratio"]),
+        float(latest["dualcell_worst_mae_ratio"]),
+        -float(latest["dualcell_worst_pearson_ratio"]),
+    )
+except (KeyError, TypeError, ValueError):
+    print("crash")
+    raise SystemExit
+
+if any(math.isnan(v) for v in latest_key):
+    print("crash")
+    raise SystemExit
+
+if not best:
+    print("keep")
+    raise SystemExit
+
+try:
+    best_key = (
+        float(best["dualcell_worst_mse_ratio"]),
+        float(best["dualcell_worst_mae_ratio"]),
+        -float(best["dualcell_worst_pearson_ratio"]),
+    )
+except (KeyError, TypeError, ValueError):
+    print("keep")
+    raise SystemExit
+
+if any(math.isnan(v) for v in best_key):
+    print("keep")
+    raise SystemExit
+
+print("keep" if latest_key < best_key else "discard")
+PY
+)"
+    elif [[ "$LATEST_STATUS" == "ok" && -n "$LATEST_TEST_MSE" ]]; then
       if [[ "$BEST_BEFORE" == "N/A" ]]; then
         DECISION="keep"
       else
@@ -454,7 +600,7 @@ PY
 
   ITER_END="$(date +%s)"
   ITER_ELAPSED=$((ITER_END - ITER_START))
-  echo "[${ORG}/${TAG}] iter=${ITER} elapsed=${ITER_ELAPSED}s new_rows=${NEW_ROWS} decision=${DECISION} case=${LATEST_CASE} status=${LATEST_STATUS} test_mse=${LATEST_TEST_MSE} test_mae=${LATEST_TEST_MAE} test_pearson=${LATEST_TEST_PEARSON}" | tee -a "$TIMING_LOG"
+  echo "[${ORG}/${TAG}] iter=${ITER} elapsed=${ITER_ELAPSED}s new_rows=${NEW_ROWS} decision=${DECISION} case=${LATEST_CASE} status=${LATEST_STATUS} test_mse=${LATEST_TEST_MSE} test_mae=${LATEST_TEST_MAE} test_pearson=${LATEST_TEST_PEARSON} dualcell_gate_pass=${LATEST_GATE_PASS}" | tee -a "$TIMING_LOG"
   echo "---" >> "$TIMING_LOG"
 done
 
