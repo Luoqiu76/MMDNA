@@ -74,9 +74,9 @@ ORG_NAME = "exp007"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "anchor_dualcell_baseline_20k_bs8_5kstep_fullvaltest_eval24"
+CASE_NAME = "hierarchical_multires_chunker_20k_bs8_5kstep_fullvaltest_eval24"
 MODEL_CONFIG_NAME = "mm_tokenize_0323_family"
-EXPERIMENT_NOTES = "exp007 当前默认研究模型为 PromoterDistalBudgetedAnchorModel；一次实验会让 GM12878 与 K562 双细胞并行双卡运行；当前默认比较预算为每个细胞系 5000 step，val_check_interval=200；dual-cell gate 的 baseline 数值使用 2026-03-28 导入的仓库原始 5k step 结果；results.tsv 主列写双细胞最差值，不做算术平均；只有两个细胞各自都优于各自 baseline 才算真正过线"
+EXPERIMENT_NOTES = "exp007 本轮尝试 HierarchicalMultiResSignalChunkerModel：用局部边界 + 全局跨模态边界融合的多分辨率 span token 进行分层聚合；一次实验会让 GM12878 与 K562 双细胞并行双卡运行；当前默认比较预算为每个细胞系 5000 step，val_check_interval=200；dual-cell gate 的 baseline 数值使用 2026-03-28 导入的仓库原始 5k step 结果；results.tsv 主列写双细胞最差值，不做算术平均；只有两个细胞各自都优于各自 baseline 才算真正过线"
 
 STEP_BUDGET = 5000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -128,7 +128,7 @@ BASE_OVERRIDES_TEMPLATE = [
 
 MODEL_OVERRIDES = [
     "task=mm_tokenize_0323_gene_pred",
-    "model._name_=PromoterDistalBudgetedAnchorModel",
+    "model._name_=HierarchicalMultiResSignalChunkerModel",
     "model.config.seq_range=20000",
     "model.pre_token_backbone.config.n_layer=4",
     "model.post_token_backbone.config.n_layer=2",
