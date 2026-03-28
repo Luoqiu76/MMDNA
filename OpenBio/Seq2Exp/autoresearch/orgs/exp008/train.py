@@ -66,6 +66,7 @@ import src.utils.train
 from autoresearch.runtime.utils import ensure_dir, now_stamp, outputs_root, slugify
 from src.callbacks.validation import ValEveryNGlobalSteps
 from src.dataloaders import SequenceDataset
+from src.models.sequence.mm_tokenize_0323.family import MMTokenize0323BudgetedBase
 from src.utils import registry
 from src.utils.config import instantiate as cfg_instantiate, to_list as cfg_to_list
 from src.utils.optim_groups import add_optimizer_hooks
@@ -75,9 +76,9 @@ ORG_NAME = "exp008"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "hierarchical_boundary_fusion_dualcell_sequential_20k_bs8_2kstep_sched50k_fullvaltest_eval24"
+CASE_NAME = "hierarchical_budgeted_token_allocator_dualcell_sequential_20k_bs8_2kstep_sched50k_fullvaltest_eval24"
 MODEL_CONFIG_NAME = "mm_tokenize_0323_family"
-EXPERIMENT_NOTES = "exp008 本轮实验模型为 HierarchicalMultiResSignalChunkerModel：在 token proposal 边界建模中融合局部边界分支与 cross-attn 全局边界分支，并把 boundary_downsample 调为 64 以提高全局边界分辨率；一次实验会按固定顺序在单张 GPU 上依次完整跑 GM12878 与 K562 两个细胞系；训练预算是每个细胞系 2000 step，但 scheduler 的 t_initial 与 warmup_t 仍按 50000 step 设计（t_initial=45000, warmup_t=5000）；默认 val_check_interval=200；dual-cell gate 的 baseline 数值改为 2026-03-28 导入的仓库原始 5k step 双细胞结果；results.tsv 主列写双细胞最差值，不做算术平均；只有两个细胞各自都优于各自 baseline 才算真正过线"
+EXPERIMENT_NOTES = "exp008 本轮实验模型为 HierarchicalBudgetedTokenAllocatorModel：保留 HierarchicalMultiResSignalChunkerModel 的局部+全局边界 token proposal，再额外引入 promoter/distal 的显式 span allocation，对有限 token 预算做分支级重加权，希望在 2000 step 短预算下更快把 token 容量压到高价值区域；一次实验会按固定顺序在单张 GPU 上依次完整跑 GM12878 与 K562 两个细胞系；训练预算是每个细胞系 2000 step，但 scheduler 的 t_initial 与 warmup_t 仍按 50000 step 设计（t_initial=45000, warmup_t=5000）；默认 val_check_interval=200；dual-cell gate 的 baseline 数值改为 2026-03-28 导入的仓库原始 5k step 双细胞结果；results.tsv 主列写双细胞最差值，不做算术平均；只有两个细胞各自都优于各自 baseline 才算真正过线"
 
 STEP_BUDGET = 2000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -130,7 +131,7 @@ BASE_OVERRIDES_TEMPLATE = [
 
 MODEL_OVERRIDES = [
     "task=mm_tokenize_0323_gene_pred",
-    "model._name_=HierarchicalMultiResSignalChunkerModel",
+    "model._name_=HierarchicalBudgetedTokenAllocatorModel",
     "model.config.seq_range=20000",
     "model.pre_token_backbone.config.n_layer=4",
     "model.post_token_backbone.config.n_layer=2",
@@ -1201,8 +1202,19 @@ class MMTokenize0323GenePredTaskLocal(BaseTaskLocal):
         return pred_expr, y_expr, aux_info
 
 
+class HierarchicalBudgetedTokenAllocatorModel(MMTokenize0323BudgetedBase):
+    # Blend hierarchical boundary proposal with branch-aware token allocation.
+    variant_name = "hierarchical_budgeted_token_allocator"
+    hierarchical_variant = True
+    allocator_variant = True
+
+
 def build_local_model(model_cfg):
     model_name = model_cfg.get("_name_")
+    if model_name == "HierarchicalBudgetedTokenAllocatorModel":
+        model_hparams = OmegaConf.to_container(model_cfg, resolve=True)
+        model_hparams.pop("_name_")
+        return HierarchicalBudgetedTokenAllocatorModel(**model_hparams)
     if model_name != "BiMambaMIRNP":
         model_cfg_copy = copy.deepcopy(model_cfg)
         return utils.instantiate(registry.model, model_cfg_copy)
