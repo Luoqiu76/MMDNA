@@ -16,7 +16,7 @@
    - `scheduler.warmup_t=5000`
 5. 默认 `val_check_interval=200`。
 6. 默认模型 baseline 是 `PromoterDistalBudgetedAnchorModel`。
-7. dual-cell gate 的 baseline 改为 anchor 双细胞基线。
+7. dual-cell gate 的 baseline 改为 2026-03-28 导入的仓库原始 `5k step` 双细胞结果。
 
 初始化时需要阅读：
 
@@ -32,11 +32,11 @@
   - `val_mse / test_mse / test_mae` 取两个细胞中的较大值
   - `test_pearson` 取两个细胞中的较小值
 - 真正 keep 规则是：
-  - `GM12878` 要同时优于自己的 anchor baseline
-  - `K562` 也要同时优于自己的 anchor baseline
+  - `GM12878` 要同时优于自己的 `5k` baseline
+  - `K562` 也要同时优于自己的 `5k` baseline
   - 只有两个细胞都过线，才算真正改进
 
-当前 `results.tsv` 的第一条数据行是从 `exp007` loop 结果里直接复制过来的 anchor 行，用作种子参考，不要手工修改它。
+当前 `results.tsv` 的第一条数据行是从 `exp007` 结果表里直接复制过来的仓库原始 `5k` 双细胞基线行，用作种子参考，不要手工修改它。
 
 ## Experimentation
 

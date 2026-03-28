@@ -7,7 +7,7 @@
   - `scheduler.t_initial=45000`
   - `scheduler.warmup_t=5000`
 - 当前默认研究模型是 `PromoterDistalBudgetedAnchorModel`。
-- dual-cell gate 的 baseline 改回 anchor 双细胞基线，数值来自 `exp007` 结果表中的 anchor 行。
+- dual-cell gate 的 baseline 改为 2026-03-28 导入的仓库原始 `5k step` 双细胞结果。
 - `results.tsv` 主列仍写双细胞最差值，不做算术平均。
-- keep 规则仍然是：`GM12878` 与 `K562` 各自都要同时优于各自 anchor baseline；只要有一个细胞不过线，就不能算改进。
-- `results.tsv` 当前第一条数据行是从 `exp007` loop 结果里直接复制过来的 anchor 行，用来做种子记录；不要手工改写它。
+- keep 规则仍然是：`GM12878` 与 `K562` 各自都要同时优于各自 `5k` baseline；只要有一个细胞不过线，就不能算改进。
+- `results.tsv` 当前第一条数据行是从 `exp007` 结果表里直接复制过来的仓库原始 `5k` 双细胞基线行，用来做种子记录；不要手工改写它。

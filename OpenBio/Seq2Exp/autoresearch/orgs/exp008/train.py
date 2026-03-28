@@ -77,7 +77,7 @@ CONFIG_NAME = "config"
 
 CASE_NAME = "anchor_dualcell_sequential_20k_bs8_2kstep_sched50k_fullvaltest_eval24"
 MODEL_CONFIG_NAME = "mm_tokenize_0323_family"
-EXPERIMENT_NOTES = "exp008 当前默认研究模型为 PromoterDistalBudgetedAnchorModel；一次实验会按固定顺序在单张 GPU 上依次完整跑 GM12878 与 K562 两个细胞系；训练预算是每个细胞系 2000 step，但 scheduler 的 t_initial 与 warmup_t 仍按 50000 step 设计（t_initial=45000, warmup_t=5000）；默认 val_check_interval=200；dual-cell gate 的 baseline 数值改为 anchor 双细胞基线；results.tsv 主列写双细胞最差值，不做算术平均；只有两个细胞各自都优于各自 baseline 才算真正过线"
+EXPERIMENT_NOTES = "exp008 当前默认研究模型为 PromoterDistalBudgetedAnchorModel；一次实验会按固定顺序在单张 GPU 上依次完整跑 GM12878 与 K562 两个细胞系；训练预算是每个细胞系 2000 step，但 scheduler 的 t_initial 与 warmup_t 仍按 50000 step 设计（t_initial=45000, warmup_t=5000）；默认 val_check_interval=200；dual-cell gate 的 baseline 数值改为 2026-03-28 导入的仓库原始 5k step 双细胞结果；results.tsv 主列写双细胞最差值，不做算术平均；只有两个细胞各自都优于各自 baseline 才算真正过线"
 
 STEP_BUDGET = 2000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -100,17 +100,17 @@ GPU_UTILIZATION_MAX = 10
 GPU_SELECTION_ORDER: Tuple[int, ...] = (7, 3, 1, 4, 0)
 
 # 这些数值只用于 dual-cell gate 比较阈值。
-# exp008 的 gate baseline 改回 anchor 双细胞基线，数值直接来自 exp007 loop 的 anchor 行。
+# exp008 的 gate baseline 使用 2026-03-28 导入的仓库原始 5k step 双细胞结果。
 CELL_BASELINES: Dict[str, Dict[str, float]] = {
     "GM12878": {
-        "test_mse": 0.22455085813999176,
-        "test_mae": 0.3581889867782593,
-        "test_pearson": 0.8705345392227173,
+        "test_mse": 0.20907224714756012,
+        "test_mae": 0.3445743918418884,
+        "test_pearson": 0.8752347826957703,
     },
     "K562": {
-        "test_mse": 0.21991147100925446,
-        "test_mae": 0.34385421872138977,
-        "test_pearson": 0.8467356562614441,
+        "test_mse": 0.19504696130752563,
+        "test_mae": 0.32499173283576965,
+        "test_pearson": 0.8555711507797241,
     },
 }
 
