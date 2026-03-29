@@ -59,6 +59,16 @@ if str(SEQ2EXP_ROOT) not in sys.path:
 from caduceus.configuration_caduceus import CaduceusConfig
 from caduceus.modeling_caduceus import Caduceus, CaduceusPreTrainedModel
 
+from src.models.sequence.GenomicMultimodalFamilyBase import (
+    avg_over_windows as family_avg_over_windows,
+    center_interval as family_center_interval,
+    select_spans as family_select_spans,
+    signal_strength_map as family_signal_strength_map,
+    span_overlap_ratio as family_span_overlap_ratio,
+    span_scale_mask as family_span_scale_mask,
+    split_vector_by_scale as family_split_vector_by_scale,
+)
+from src.models.sequence.mm_tokenize_0323.family import MultiModalToMeSoftMergerModel
 import src.tasks.metrics as task_metrics
 import src.utils as utils
 import src.utils.train
@@ -74,9 +84,9 @@ ORG_NAME = "exp007"
 CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
-CASE_NAME = "anchor_dualcell_baseline_20k_bs8_5kstep_fullvaltest_eval24"
+CASE_NAME = "dualcell_peak_conditioned_sparse_region_merge_bd64_20k_bs8_5kstep_fullvaltest_eval24"
 MODEL_CONFIG_NAME = "mm_tokenize_0323_family"
-EXPERIMENT_NOTES = "exp007 当前默认研究模型为 PromoterDistalBudgetedAnchorModel；一次实验会让 GM12878 与 K562 双细胞并行双卡运行；当前默认比较预算为每个细胞系 5000 step，val_check_interval=200；dual-cell gate 的 baseline 数值使用 2026-03-28 导入的仓库原始 5k step 结果；results.tsv 主列写双细胞最差值，不做算术平均；只有两个细胞各自都优于各自 baseline 才算真正过线"
+EXPERIMENT_NOTES = "exp007 本轮模型改为 PeakConditionedSparseRegionMergeModel（以 MultiModalToMeSoftMergerModel 为底座，只在连续弱证据且缺少强峰值的 distal 小片段上生成稀疏 region token，并把 cross-attn boundary 仅作为条件式 region merge 的先验，避免像上一轮那样把 K562 上仍有用的小尺度峰值 token 一起抹平）；一次实验会让 GM12878 与 K562 双细胞并行双卡运行；当前默认比较预算为每个细胞系 5000 step，val_check_interval=200；dual-cell gate 的 baseline 数值使用 2026-03-28 导入的仓库原始 5k step 结果；results.tsv 主列写双细胞最差值，不做算术平均；只有两个细胞各自都优于各自 baseline 才算真正过线"
 
 STEP_BUDGET = 5000
 HARD_TIMEOUT_SECONDS = 7200.0
@@ -128,10 +138,11 @@ BASE_OVERRIDES_TEMPLATE = [
 
 MODEL_OVERRIDES = [
     "task=mm_tokenize_0323_gene_pred",
-    "model._name_=PromoterDistalBudgetedAnchorModel",
+    "model._name_=PeakConditionedSparseRegionMergeModel",
     "model.config.seq_range=20000",
     "model.pre_token_backbone.config.n_layer=4",
     "model.post_token_backbone.config.n_layer=2",
+    "model.boundary_downsample=64",
 ]
 
 # ==== 研究方向约束 ====
@@ -490,6 +501,305 @@ def current_model_name_for_results() -> str:
         if override.startswith("model._name_="):
             return override.split("=", 1)[1]
     return MODEL_CONFIG_NAME
+
+
+class PeakConditionedSparseRegionMergeModel(MultiModalToMeSoftMergerModel):
+    variant_name = "peak_conditioned_sparse_region_merge"
+
+    def __init__(
+        self,
+        weak_region_window: int = 5,
+        weak_region_topk: int = 2,
+        weak_region_threshold: float = 0.18,
+        weak_region_small_scales: int = 2,
+        weak_region_peak_gate: float = 0.22,
+        weak_region_boundary_gate: float = 0.42,
+        **kwargs,
+    ) -> None:
+        super().__init__(**kwargs)
+        weak_region_window = max(3, int(weak_region_window))
+        if weak_region_window % 2 == 0:
+            weak_region_window += 1
+        self.weak_region_window = weak_region_window
+        self.weak_region_topk = max(1, int(weak_region_topk))
+        self.weak_region_threshold = float(weak_region_threshold)
+        self.weak_region_small_scales = max(1, int(weak_region_small_scales))
+        self.weak_region_peak_gate = float(weak_region_peak_gate)
+        self.weak_region_boundary_gate = float(weak_region_boundary_gate)
+        self.weak_region_project = nn.Sequential(
+            nn.LayerNorm(self.d_model + 4),
+            nn.Linear(self.d_model + 4, self.d_model),
+            nn.GELU(),
+            nn.Linear(self.d_model, self.d_model),
+        )
+        self.weak_region_mix_logit = nn.Parameter(torch.tensor(-0.4))
+
+    def _tokenize(
+        self,
+        seqs: torch.Tensor,
+        hidden_states: torch.Tensor,
+        signals: torch.Tensor,
+        bio_mask: Optional[torch.Tensor],
+        peak_mask: Optional[torch.Tensor],
+        mask_regions: Optional[torch.Tensor],
+    ):
+        tokenized = super()._tokenize(
+            seqs=seqs,
+            hidden_states=hidden_states,
+            signals=signals,
+            bio_mask=bio_mask,
+            peak_mask=peak_mask,
+            mask_regions=mask_regions,
+        )
+        batch_size, seq_len, _ = hidden_states.shape
+        center_mask = self._center_mask(seq_len, hidden_states.device, batch_size)
+        signal_strength = family_signal_strength_map(
+            signals,
+            peak_mask=peak_mask,
+            bio_mask=bio_mask,
+            mask_regions=mask_regions,
+        )
+        signal_quantile = torch.quantile(signal_strength.detach(), 0.85, dim=1, keepdim=True)
+        strong_peak_map = (signal_strength >= signal_quantile).to(signal_strength.dtype)
+        _, cross_boundary_probs = self._cross_attn_boundary(hidden_states, signals, signal_strength, center_mask)
+        tokenized.extra["span_signal_strength"] = family_avg_over_windows(
+            signal_strength,
+            self.span_sizes,
+            self.stride_ratio,
+        )
+        tokenized.extra["span_peak_support"] = family_avg_over_windows(
+            strong_peak_map,
+            self.span_sizes,
+            self.stride_ratio,
+        )
+        tokenized.extra["span_boundary_support"] = family_avg_over_windows(
+            tokenized.boundary_probs,
+            self.span_sizes,
+            self.stride_ratio,
+        )
+        tokenized.extra["span_cross_boundary_support"] = family_avg_over_windows(
+            cross_boundary_probs,
+            self.span_sizes,
+            self.stride_ratio,
+        )
+        return tokenized
+
+    def _build_sparse_region_tokens(
+        self,
+        distal_embeddings: torch.Tensor,
+        distal_metadata: Dict[str, torch.Tensor],
+        distal_importance: torch.Tensor,
+        distal_peak_support: torch.Tensor,
+        distal_boundary_support: torch.Tensor,
+        distal_cross_boundary_support: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        batch_size = distal_embeddings.size(0)
+        max_region_tokens = max(1, self.weak_region_topk * self.weak_region_small_scales)
+        zero_tokens = distal_embeddings.new_zeros(batch_size, max_region_tokens, self.d_model)
+        zero_counts = distal_embeddings.new_zeros(batch_size)
+        zero_scores = distal_embeddings.new_zeros(batch_size)
+        if distal_embeddings.size(1) == 0:
+            return zero_tokens, zero_counts, zero_scores
+
+        allowed_span_sizes = set(sorted(self.distal_span_sizes)[: self.weak_region_small_scales])
+        scale_embedding_chunks = [
+            distal_embeddings[:, distal_metadata["scale_ids"] == scale_id, :]
+            for scale_id in range(len(self.span_sizes))
+        ]
+        scale_importance_chunks = family_split_vector_by_scale(distal_importance, distal_metadata["counts_per_scale"])
+        scale_peak_chunks = family_split_vector_by_scale(distal_peak_support, distal_metadata["counts_per_scale"])
+        scale_boundary_chunks = family_split_vector_by_scale(distal_boundary_support, distal_metadata["counts_per_scale"])
+        scale_cross_chunks = family_split_vector_by_scale(
+            distal_cross_boundary_support,
+            distal_metadata["counts_per_scale"],
+        )
+
+        batch_region_tokens: List[torch.Tensor] = []
+        batch_region_counts: List[torch.Tensor] = []
+        batch_region_scores: List[torch.Tensor] = []
+        mix = torch.sigmoid(self.weak_region_mix_logit)
+
+        for batch_idx in range(batch_size):
+            candidates: List[Tuple[float, torch.Tensor]] = []
+            for scale_id, span_size in enumerate(self.span_sizes):
+                if span_size not in allowed_span_sizes:
+                    continue
+                emb_scale = scale_embedding_chunks[scale_id][batch_idx]
+                if emb_scale.size(0) < 2:
+                    continue
+
+                importance_scale = scale_importance_chunks[scale_id][batch_idx]
+                peak_scale = scale_peak_chunks[scale_id][batch_idx]
+                boundary_scale = scale_boundary_chunks[scale_id][batch_idx]
+                cross_boundary_scale = scale_cross_chunks[scale_id][batch_idx]
+                weak_scale = (1.0 - importance_scale).clamp(0.0, 1.0)
+                weak_scale = weak_scale * (1.0 - peak_scale).clamp(0.0, 1.0)
+                weak_scale = weak_scale * (1.0 - 0.5 * (boundary_scale + cross_boundary_scale)).clamp(0.0, 1.0)
+
+                window = min(self.weak_region_window, emb_scale.size(0))
+                if window < 2:
+                    continue
+                if window % 2 == 0:
+                    window -= 1
+                if window < 2:
+                    continue
+
+                weak_window = F.avg_pool1d(
+                    weak_scale.view(1, 1, -1),
+                    kernel_size=window,
+                    stride=1,
+                    padding=window // 2,
+                ).view(-1)
+                peak_window = F.max_pool1d(
+                    peak_scale.view(1, 1, -1),
+                    kernel_size=window,
+                    stride=1,
+                    padding=window // 2,
+                ).view(-1)
+                boundary_window = F.avg_pool1d(
+                    torch.maximum(boundary_scale, cross_boundary_scale).view(1, 1, -1),
+                    kernel_size=window,
+                    stride=1,
+                    padding=window // 2,
+                ).view(-1)
+                sparse_gate = (peak_window <= self.weak_region_peak_gate).to(weak_window.dtype)
+                sparse_gate = sparse_gate * (boundary_window <= self.weak_region_boundary_gate).to(weak_window.dtype)
+                candidate_scores = weak_window * (1.0 - peak_window).clamp(0.0, 1.0)
+                candidate_scores = candidate_scores * (1.0 - boundary_window).clamp(0.0, 1.0) * sparse_gate
+                candidate_scores = candidate_scores.clone()
+
+                for _ in range(self.weak_region_topk):
+                    index = int(candidate_scores.argmax().item())
+                    score = float(candidate_scores[index].item())
+                    if score <= self.weak_region_threshold:
+                        break
+                    start = max(0, index - window // 2)
+                    end = min(emb_scale.size(0), start + window)
+                    start = max(0, end - window)
+                    weights = weak_scale[start:end].clamp_min(1.0e-4)
+                    region_embed = (emb_scale[start:end] * weights.unsqueeze(-1)).sum(dim=0) / weights.sum()
+                    region_stats = emb_scale.new_tensor(
+                        [
+                            float(weak_window[index].item()),
+                            float(1.0 - peak_window[index].item()),
+                            float(1.0 - boundary_window[index].item()),
+                            float(span_size) / float(max(self.distal_span_sizes)),
+                        ]
+                    )
+                    projected = self.weak_region_project(torch.cat([region_embed, region_stats], dim=0))
+                    region_token = region_embed + mix * projected
+                    region_token = region_token * (0.5 + score)
+                    candidates.append((score, region_token))
+                    left = max(0, index - window // 2)
+                    right = min(candidate_scores.numel(), index + window // 2 + 1)
+                    candidate_scores[left:right] = -1.0
+
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            chosen = candidates[:max_region_tokens]
+            token_buffer: List[torch.Tensor] = [token for _, token in chosen]
+            score_values = [score for score, _ in chosen]
+            while len(token_buffer) < max_region_tokens:
+                token_buffer.append(distal_embeddings.new_zeros(self.d_model))
+            batch_region_tokens.append(torch.stack(token_buffer, dim=0))
+            batch_region_counts.append(
+                distal_embeddings.new_tensor(float(len(chosen)))
+            )
+            batch_region_scores.append(
+                distal_embeddings.new_tensor(float(sum(score_values) / len(score_values))) if score_values else distal_embeddings.new_zeros(())
+            )
+
+        return (
+            torch.stack(batch_region_tokens, dim=0) if batch_region_tokens else zero_tokens,
+            torch.stack(batch_region_counts, dim=0) if batch_region_counts else zero_counts,
+            torch.stack(batch_region_scores, dim=0) if batch_region_scores else zero_scores,
+        )
+
+    def _build_branch_tokens(
+        self,
+        tokenized,
+        hidden_states: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, Any]]:
+        batch_size = hidden_states.size(0)
+        device = hidden_states.device
+        dtype = hidden_states.dtype
+        center_start, center_end = family_center_interval(hidden_states.size(1), self.center_keep_len)
+        overlap_ratio = family_span_overlap_ratio(tokenized.span_metadata, center_start, center_end)
+        center_mask = overlap_ratio > 0.0
+
+        promoter_mask = center_mask & family_span_scale_mask(
+            tokenized.span_metadata,
+            self.span_sizes,
+            self.promoter_span_sizes,
+        )
+        distal_mask = (~center_mask) & family_span_scale_mask(
+            tokenized.span_metadata,
+            self.span_sizes,
+            self.distal_span_sizes,
+        )
+
+        if tokenized.distal_keep_mask is not None:
+            distal_mask = distal_mask & tokenized.distal_keep_mask[0]
+
+        promoter_embeddings, promoter_metadata = family_select_spans(
+            tokenized.span_embeddings,
+            tokenized.span_metadata,
+            promoter_mask,
+        )
+        distal_embeddings, distal_metadata = family_select_spans(
+            tokenized.span_embeddings,
+            tokenized.span_metadata,
+            distal_mask,
+        )
+
+        promoter_scale = tokenized.span_importance[:, promoter_mask]
+        distal_scale = tokenized.span_importance[:, distal_mask]
+        if promoter_embeddings.size(1) > 0:
+            promoter_embeddings = promoter_embeddings * (0.5 + promoter_scale.unsqueeze(-1))
+        if distal_embeddings.size(1) > 0:
+            distal_embeddings = distal_embeddings * (0.5 + distal_scale.unsqueeze(-1))
+
+        region_tokens = None
+        weak_region_count = hidden_states.new_zeros(batch_size)
+        weak_region_score = hidden_states.new_zeros(batch_size)
+        if distal_embeddings.size(1) > 0:
+            region_tokens, weak_region_count, weak_region_score = self._build_sparse_region_tokens(
+                distal_embeddings=distal_embeddings,
+                distal_metadata=distal_metadata,
+                distal_importance=tokenized.span_importance[:, distal_mask],
+                distal_peak_support=tokenized.extra["span_peak_support"][:, distal_mask],
+                distal_boundary_support=tokenized.extra["span_boundary_support"][:, distal_mask],
+                distal_cross_boundary_support=tokenized.extra["span_cross_boundary_support"][:, distal_mask],
+            )
+            if region_tokens is not None and region_tokens.size(1) > 0:
+                distal_embeddings = torch.cat([distal_embeddings, region_tokens], dim=1)
+
+        promoter_tokens = self._aggregate_or_zero(
+            self.promoter_aggregator,
+            promoter_embeddings,
+            batch_size,
+            device,
+            dtype,
+            self.promoter_latent_tokens,
+        )
+        distal_tokens = self._aggregate_or_zero(
+            self.distal_aggregator,
+            distal_embeddings,
+            batch_size,
+            device,
+            dtype,
+            self.distal_latent_tokens,
+        )
+        aux = {
+            "promoter_metadata": promoter_metadata,
+            "distal_metadata": distal_metadata,
+            "center_overlap_ratio": overlap_ratio,
+            "weak_region_token_count": weak_region_count.mean(),
+            "weak_region_token_score": weak_region_score.mean(),
+        }
+        return promoter_tokens, distal_tokens, aux
+
+
+registry.model["PeakConditionedSparseRegionMergeModel"] = PeakConditionedSparseRegionMergeModel
 
 # ==== baseline 模型定义 ====
 def entropy(mask: torch.Tensor, eps: float = 1e-10) -> torch.Tensor:
