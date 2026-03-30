@@ -28,7 +28,7 @@
 
 ### 1.1 默认优先激进结构改动，而不是小修小补
 
-除少数明确锚定的比较口径外，几乎所有设计都可以修改。  
+除少数固定比较口径外，几乎所有设计都可以修改。  
 你应默认优先尝试以下类型的改动，而不是反复停留在细小调参上：
 
 - 新的 token 化方式
@@ -94,8 +94,8 @@
 这不是一个“真正的短跑任务”。  
 这是在**真实长跑调度轨道上做早期筛选**。
 
-### 2.3 不得擅自更改的锚点
-以下锚点默认不可修改：
+### 2.3 不得擅自更改的固定比较协议
+以下比较协议默认不可修改：
 
 - `reference_max_steps = 50000`
 - `compare_stop_step = 1000`
@@ -165,7 +165,7 @@
 - 如何显式建模层级、重叠、软边界、多尺度结构
 
 ### 4.2 明确应避免的旧路线
-`exp009` 与 `exp007` 一样，默认**不要沿用** `exp005` 那种总体范式：
+默认**不要沿用** 旧的“先学 mask / distribution，再做过滤”的总体范式：
 
 - distribution / prior / posterior
 - 学习 mask
@@ -183,11 +183,11 @@
 - token 如何由多模态共同塑形
 - token 如何在多尺度上交换和聚合信息
 
-### 4.3 baseline 只是锚点，不是模板
+### 4.3 baseline 只是比较基准，不是模板
 当前 `train.py` 中的 `GeneExpBiMamba`（caduceus with signals）只作为：
 
 - 当前 baseline
-- 比较锚点
+- 比较基准
 - 起跑线
 
 它不是后续结构搜索的模板。  
@@ -433,15 +433,11 @@ python autoresearch/prepare.py --name exp009
 
 * `GeneExpBiMamba`
 
-不是：
-
-* `PromoterDistalBudgetedAnchorModel`
-* 其他 org 的最佳模型
-* 任何外部模型
+不是任何其他现成模型、外部模型或历史最佳结果。
 
 注意：
 
-* baseline 只作为当前 org 的比较锚点
+* baseline 只作为当前 org 的比较基准
 * baseline 不是后续设计模板
 * baseline 也必须按双细胞并行完整跑
 * 最后只写一条双细胞 baseline 到 `results.tsv`
@@ -509,7 +505,7 @@ tail -n 50 run.log
 
 ## 12. What You May Change
 
-在不违反锚点协议的前提下，默认允许修改：
+在不违反固定比较协议的前提下，默认允许修改：
 
 * 模型架构
 * token 化方式
@@ -799,7 +795,7 @@ case_name	model_name	commit	run_name	run_dir	status	val_mse	test_mse	test_mae	te
 
 `exp009` 的本质是：
 
-> 在固定的双细胞、50k 调度 / 1k 比较锚点下，持续进行文献驱动的激进结构搜索，重点探索多模态参与 DNA tokenization、token grouping、token routing、token fusion 与多分辨率对齐的新模型设计，而不是停留在旧 mask 路线的小修小补上。
+> 在固定的双细胞、50k 调度 / 1k 比较口径下，持续进行文献驱动的激进结构搜索，重点探索多模态参与 DNA tokenization、token grouping、token routing、token fusion 与多分辨率对齐的新模型设计，而不是停留在旧 mask 路线的小修小补上。
 
 ```
 ```
