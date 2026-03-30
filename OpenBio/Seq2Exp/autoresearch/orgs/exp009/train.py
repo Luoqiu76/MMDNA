@@ -75,9 +75,9 @@ CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
 LOCAL_BASELINE_CASE_NAME = "baseline_bimamba_signal_dualcell_parallel_20k_bs8_1kstop_sched50k_fullvaltest_eval24"
-CASE_NAME = LOCAL_BASELINE_CASE_NAME
+CASE_NAME = "signalguided_tokenlearner_bimamba_dualcell_parallel_20k_bs8_1kstop_sched50k_fullvaltest_eval24"
 MODEL_CONFIG_NAME = "gene_express_bi_mamba"
-EXPERIMENT_NOTES = "exp009 当前默认研究模型为 GeneExpBiMamba（Caduceus with signals baseline）；一次实验会让 GM12878 与 K562 双细胞并行双卡运行；训练配置显式按 50000 step 长跑口径组织，scheduler 也保持 50k 口径；但比较时只取每个细胞系前 1000 step 的结果并在 1000 step 主动停止，val_check_interval=200；dual-cell gate 会优先使用本地 results.tsv 中的 BiMamba-with-signals 50k-sched 1k baseline，如尚未生成则暂时回退到 2026-03-28 导入的仓库原始 5k step 双细胞结果；results.tsv 主列写双细胞最差值，不做算术平均；只有两个细胞各自都优于各自 baseline 才算真正过线"
+EXPERIMENT_NOTES = "exp009 本轮测试 SignalGuidedTokenLearnerBiMamba：保留 GeneExpBiMamba 的 Caduceus 主干，但不再对中心窗口做固定平均池化；改为用原始/平滑/边界信号与 promoter 中心偏置共同生成自适应 token proposal，再用轻量 token self-attention 做读出；一次实验会让 GM12878 与 K562 双细胞并行双卡运行；训练配置显式按 50000 step 长跑口径组织，scheduler 也保持 50k 口径；但比较时只取每个细胞系前 1000 step 的结果并在 1000 step 主动停止，val_check_interval=200；dual-cell gate 会优先使用本地 results.tsv 中的 BiMamba-with-signals 50k-sched 1k baseline，如尚未生成则暂时回退到 2026-03-28 导入的仓库原始 5k step 双细胞结果；results.tsv 主列写双细胞最差值，不做算术平均；只有两个细胞各自都优于各自 baseline 才算真正过线"
 
 LONGRUN_REFERENCE_MAX_STEPS = 50000
 COMPARE_STOP_STEP = 1000
@@ -135,7 +135,18 @@ BASE_OVERRIDES_TEMPLATE = [
 
 MODEL_OVERRIDES = [
     "task=gene_pred",
+    "model._name_=SignalGuidedTokenLearnerBiMamba",
     "model.config.n_layer=4",
+    "+model.num_learned_tokens=12",
+    "+model.num_promoter_tokens=2",
+    "+model.token_refiner_layers=2",
+    "+model.token_refiner_heads=4",
+    "+model.token_dropout=0.1",
+    "+model.token_scorer_hidden=128",
+    "+model.signal_fine_smoothing=17",
+    "+model.signal_coarse_smoothing=129",
+    "+model.hidden_fine_smoothing=33",
+    "+model.hidden_coarse_smoothing=257",
 ]
 
 # ==== 研究方向约束 ====
@@ -1199,6 +1210,205 @@ class GeneBiMambaMIRNPLocal(CaduceusPreTrainedModel):
         return logits, aux_infor, mask
 
 
+class TokenRefinementBlock(nn.Module):
+    def __init__(self, d_model: int, num_heads: int = 4, dropout: float = 0.1):
+        super().__init__()
+        self.attn_norm = nn.LayerNorm(d_model)
+        self.self_attn = nn.MultiheadAttention(
+            embed_dim=d_model,
+            num_heads=num_heads,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.out_dropout = nn.Dropout(dropout)
+        self.ff_norm = nn.LayerNorm(d_model)
+        self.ff = nn.Sequential(
+            nn.Linear(d_model, d_model * 4),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model * 4, d_model),
+            nn.Dropout(dropout),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        attn_inputs = self.attn_norm(x)
+        attn_out, _ = self.self_attn(attn_inputs, attn_inputs, attn_inputs, need_weights=False)
+        x = x + self.out_dropout(attn_out)
+        x = x + self.ff(self.ff_norm(x))
+        return x
+
+
+class SignalGuidedTokenLearnerBiMamba(CaduceusPreTrainedModel):
+    def __init__(self, config: CaduceusConfig, device=None, dtype=None, **kwargs):
+        del device, dtype
+        local_kwargs = dict(kwargs)
+        self.num_learned_tokens = int(local_kwargs.pop("num_learned_tokens", 12))
+        self.num_promoter_tokens = max(1, int(local_kwargs.pop("num_promoter_tokens", 2)))
+        self.token_refiner_layers = int(local_kwargs.pop("token_refiner_layers", 2))
+        self.token_refiner_heads = int(local_kwargs.pop("token_refiner_heads", 4))
+        self.token_dropout_p = float(local_kwargs.pop("token_dropout", 0.1))
+        self.token_scorer_hidden = int(local_kwargs.pop("token_scorer_hidden", config.d_model))
+        self.signal_fine_smoothing = int(local_kwargs.pop("signal_fine_smoothing", 17))
+        self.signal_coarse_smoothing = int(local_kwargs.pop("signal_coarse_smoothing", 129))
+        self.hidden_fine_smoothing = int(local_kwargs.pop("hidden_fine_smoothing", 33))
+        self.hidden_coarse_smoothing = int(local_kwargs.pop("hidden_coarse_smoothing", 257))
+        super().__init__(config)
+        self.promo_len = int(config.center_len)
+        self.unused_kwargs = dict(local_kwargs)
+
+        if config.interact == "concat":
+            input_dim = config.base_size + config.signal_size
+        elif config.interact == "no_signal":
+            input_dim = config.base_size
+        else:
+            raise NotImplementedError(f"SignalGuidedTokenLearnerBiMamba 仅支持 interact=concat/no_signal，收到 {config.interact}")
+
+        self.input_layer = nn.Linear(input_dim, config.d_model)
+        self.input_norm = nn.LayerNorm(config.d_model)
+        self.input_dropout = nn.Dropout(self.token_dropout_p)
+        self.caduceus = Caduceus(config, ignore_embed_layer=True)
+        self.hidden_norm = nn.LayerNorm(config.d_model)
+
+        signal_feature_dim = config.signal_size * 5 + 1
+        self.signal_feature_proj = nn.Sequential(
+            nn.Linear(signal_feature_dim, config.d_model),
+            nn.GELU(),
+            nn.Linear(config.d_model, config.d_model),
+        )
+        proposal_input_dim = config.d_model * 4
+        self.proposal_mlp = nn.Sequential(
+            nn.LayerNorm(proposal_input_dim),
+            nn.Linear(proposal_input_dim, self.token_scorer_hidden),
+            nn.GELU(),
+            nn.Dropout(self.token_dropout_p),
+            nn.Linear(self.token_scorer_hidden, self.token_scorer_hidden),
+            nn.GELU(),
+        )
+        self.token_score_head = nn.Linear(self.token_scorer_hidden, self.num_learned_tokens)
+        self.token_temperature = nn.Parameter(torch.ones(self.num_learned_tokens))
+        self.readout_gate = nn.Linear(config.d_model, 1)
+        self.token_refiner = nn.ModuleList(
+            [
+                TokenRefinementBlock(
+                    d_model=config.d_model,
+                    num_heads=self.token_refiner_heads,
+                    dropout=self.token_dropout_p,
+                )
+                for _ in range(self.token_refiner_layers)
+            ]
+        )
+        self.token_output_norm = nn.LayerNorm(config.d_model)
+        self.pToExpr = nn.Sequential(
+            nn.LayerNorm(config.d_model + config.rna_feat_dim if config.useRNAFeat else config.d_model),
+            nn.Linear(config.d_model + config.rna_feat_dim if config.useRNAFeat else config.d_model, config.d_model),
+            nn.GELU(),
+            nn.Dropout(self.token_dropout_p),
+            nn.Linear(config.d_model, config.d_model),
+            nn.GELU(),
+            nn.Dropout(self.token_dropout_p),
+            nn.Linear(config.d_model, 1),
+        )
+        self.post_init()
+
+    def _center_bias(self, sequence_length: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        positions = torch.arange(sequence_length, device=device, dtype=dtype)
+        center = 0.5 * float(sequence_length - 1)
+        promo_half = max(float(self.promo_len) / 2.0, 1.0)
+        bias = torch.exp(-0.5 * ((positions - center) / promo_half) ** 2)
+        return bias.view(1, sequence_length, 1)
+
+    def _promoter_bounds(self, sequence_length: int) -> Tuple[int, int]:
+        width = min(sequence_length, max(1, self.promo_len))
+        start = max(0, (sequence_length - width) // 2)
+        end = min(sequence_length, start + width)
+        return start, end
+
+    def _signal_feature_stack(self, signals: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        signal_fine = smooth_avg(signals, self.signal_fine_smoothing)
+        signal_coarse = smooth_avg(signals, self.signal_coarse_smoothing)
+        signal_boundary = boundary_strength(signal_fine)
+        signal_delta = signal_fine - signal_coarse
+        signal_saliency = (
+            signals.abs().mean(dim=-1)
+            + signal_boundary.abs().mean(dim=-1)
+            + signal_delta.abs().mean(dim=-1)
+        )
+        return torch.cat([signals, signal_fine, signal_coarse, signal_boundary, signal_delta], dim=-1), signal_saliency
+
+    def _promoter_anchor_tokens(
+        self,
+        hidden_states: torch.Tensor,
+        signal_saliency: torch.Tensor,
+    ) -> torch.Tensor:
+        sequence_length = hidden_states.shape[1]
+        start, end = self._promoter_bounds(sequence_length)
+        promoter_hidden = hidden_states[:, start:end, :]
+        promoter_saliency = signal_saliency[:, start:end]
+        promoter_mean = promoter_hidden.mean(dim=1)
+        promoter_weights = torch.softmax(promoter_saliency, dim=-1)
+        promoter_peak = torch.bmm(promoter_weights.unsqueeze(1), promoter_hidden).squeeze(1)
+        tokens = [promoter_mean, promoter_peak]
+        if self.num_promoter_tokens > 2:
+            promoter_mixture = torch.softmax(promoter_saliency * 0.5, dim=-1)
+            promoter_context = torch.bmm(promoter_mixture.unsqueeze(1), promoter_hidden).squeeze(1)
+            tokens.extend([promoter_context for _ in range(self.num_promoter_tokens - 2)])
+        return torch.stack(tokens[: self.num_promoter_tokens], dim=1)
+
+    def forward(
+        self,
+        seqs,
+        signals,
+        rna_feat=None,
+        bio_mask=None,
+        mask_regions=None,
+        peak_mask=None,
+        output_hidden_states=False,
+        return_dict=False,
+    ):
+        del bio_mask, mask_regions, peak_mask, output_hidden_states, return_dict
+        signals = signals[..., : self.config.signal_size]
+        if self.config.interact == "concat":
+            inputs = torch.cat([seqs, signals], dim=-1)
+        else:
+            inputs = seqs
+        inputs_embeds = self.input_dropout(self.input_norm(self.input_layer(inputs)))
+        hidden_states = self.caduceus(
+            input_ids=None,
+            inputs_embeds=inputs_embeds,
+            output_hidden_states=False,
+            return_dict=False,
+        )
+        hidden_states = self.hidden_norm(hidden_states)
+
+        center_bias = self._center_bias(hidden_states.shape[1], hidden_states.device, hidden_states.dtype)
+        signal_features, signal_saliency = self._signal_feature_stack(signals)
+        signal_features = torch.cat([signal_features, center_bias.expand(hidden_states.shape[0], -1, -1)], dim=-1)
+        signal_context = self.signal_feature_proj(signal_features)
+        hidden_fine = smooth_avg(hidden_states, self.hidden_fine_smoothing)
+        hidden_coarse = smooth_avg(hidden_states, self.hidden_coarse_smoothing)
+        proposal_inputs = torch.cat([hidden_states, hidden_fine, hidden_coarse, signal_context], dim=-1)
+        proposal_hidden = self.proposal_mlp(proposal_inputs)
+
+        token_logits = self.token_score_head(proposal_hidden).transpose(1, 2)
+        token_temperature = self.token_temperature.abs().view(1, -1, 1).clamp_min(0.5)
+        center_logits = center_bias.transpose(1, 2)
+        token_logits = token_logits / token_temperature + 0.5 * center_logits
+        token_weights = torch.softmax(token_logits, dim=-1)
+        learned_tokens = torch.matmul(token_weights, hidden_states)
+
+        promoter_tokens = self._promoter_anchor_tokens(hidden_states, signal_saliency + center_bias.squeeze(-1))
+        tokens = torch.cat([promoter_tokens, learned_tokens], dim=1)
+        for block in self.token_refiner:
+            tokens = block(tokens)
+        tokens = self.token_output_norm(tokens)
+        readout_weights = torch.softmax(self.readout_gate(tokens).squeeze(-1), dim=-1)
+        pooled_tokens = torch.sum(tokens * readout_weights.unsqueeze(-1), dim=1)
+
+        p_embed = torch.cat([pooled_tokens, rna_feat], dim=-1) if self.config.useRNAFeat else pooled_tokens
+        logits = self.pToExpr(p_embed).float()
+        return logits
+
+
 # ==== task / loss / metric 定义 ====
 class BaseTaskLocal:
     def __init__(self, dataset=None, model=None, loss=None, loss_val=None, metrics=None):
@@ -1279,6 +1489,15 @@ def build_local_model(model_cfg):
             config = CaduceusConfig(**config)
         model_cls = hydra.utils.get_class(registry.model[model_name])
         return model_cls(config, **model_hparams)
+    if model_name == "SignalGuidedTokenLearnerBiMamba":
+        model_hparams = OmegaConf.to_container(model_cfg, resolve=True)
+        model_hparams.pop("_name_", None)
+        config = model_hparams.pop("config")
+        if isinstance(config, dict):
+            config = dict(config)
+            config.pop("_target_", None)
+            config = CaduceusConfig(**config)
+        return SignalGuidedTokenLearnerBiMamba(config, **model_hparams)
     if model_name != "BiMambaMIRNP":
         model_cfg_copy = copy.deepcopy(model_cfg)
         config = model_cfg_copy.get("config")
