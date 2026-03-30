@@ -114,6 +114,19 @@ exp007 特殊规则：
 - 单细胞明细应写进各自的运行子目录和 `experiment_summary.json`，不要把 exp007 改回单细胞版本。
 EOF
 )"
+elif [[ "$ORG" == "exp009" ]]; then
+  SPECIAL_PROMPT_NOTE="$(cat <<'EOF'
+
+exp009 特殊规则：
+- `train.py` 一次实验会并行完整跑两个细胞系：`GM12878` 与 `K562` 各自占用一张 GPU。
+- `results.tsv` 只会追加一行双细胞汇总结果，但不做算术平均。
+- `val_mse / test_mse / test_mae` 写两个细胞中的较大值，`test_pearson` 写两个细胞中的较小值。
+- 真正 keep 规则不是“平均变好”，而是 `GM12878` 与 `K562` 各自都要同时优于各自 baseline。
+- `results.tsv` 会额外写 `gm12878_*`、`k562_*`、`dualcell_gate_*` 字段；外层脚本会按这些字段判定 keep / discard。
+- 当前默认比较预算是每个细胞系 `1000 step`，但调度口径仍按 `50000 step` 组织。
+- 单细胞明细应写进各自的运行子目录和 `experiment_summary.json`，不要把 exp009 改回单细胞版本。
+EOF
+)"
 fi
 
 
@@ -179,7 +192,7 @@ with path.open("r", encoding="utf-8", newline="") as f:
     for row in reader:
         if row.get("status") != "ok":
             continue
-        if org == "exp007":
+        if org in {"exp007", "exp009"}:
             if str(row.get("dualcell_gate_pass", "")).lower() != "true":
                 continue
             try:
@@ -237,7 +250,7 @@ org = sys.argv[2]
 if not row:
     print("N/A")
     raise SystemExit
-if org == "exp007":
+if org in {"exp007", "exp009"}:
     print(
         "gate_pass=true,worst_mse_ratio={:.6f},worst_mae_ratio={:.6f},worst_pearson_ratio={:.6f}".format(
             float(row["dualcell_worst_mse_ratio"]),
@@ -433,7 +446,7 @@ while true; do
   fi
 
   REQUIRED_GPU_COUNT=1
-  if [[ "$ORG" == "exp007" ]]; then
+  if [[ "$ORG" == "exp007" || "$ORG" == "exp009" ]]; then
     REQUIRED_GPU_COUNT=2
   fi
 
@@ -509,7 +522,7 @@ PY
     LATEST_TEST_PEARSON="${PARSED[4]:-N/A}"
     LATEST_GATE_PASS="${PARSED[5]:-n/a}"
 
-    if [[ "$ORG" == "exp007" ]]; then
+    if [[ "$ORG" == "exp007" || "$ORG" == "exp009" ]]; then
       DECISION="$(python - <<'PY' "$LATEST_JSON" "$BEST_BEFORE_JSON"
 import json
 import math
