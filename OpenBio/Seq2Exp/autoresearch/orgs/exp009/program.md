@@ -608,19 +608,30 @@ python train.py > run.log 2>&1
 grep "status=" run.log
 ```
 
-9. 如果无输出，则：
+9. 判断本轮是否真正完成
+
+只有在**当前候选模型**成功完成双细胞运行，并且写出至少一条 `status=ok` 的结果时，本轮才算完成。
+
+以下情况都**不算**一轮完整实验结束：
+
+* 只启动了进程，但还没有完整结果
+* 只写出了 traceback 或 failure trace
+* 只写出 `status=failed`
+* 因低级实现错误而中途中断
+
+10. 如果无输出，则：
 
 ```bash
 tail -n 50 run.log
 ```
 
-10. 若只是低级错误，则修复后重跑
-11. 若想法本身不成立，则放弃该想法
-12. 将结果记录到 `results.tsv`
-13. 若结果变好，则推进分支、保留 commit
-14. 若结果相同或更差，则 `git reset` 回滚到开始前状态
-15. 将尝试内容、来源灵感、失败原因与结论写入 `notes.md`
-16. 继续下一个想法
+11. 若只是低级错误，则继续修复**同一个候选模型**并重跑，直到它真正跑出 `status=ok` 的结果，或被明确放弃
+12. 只有在多次修复后仍无法正常运行，或结构想法本身明显不成立时，才允许放弃该想法
+13. 将结果记录到 `results.tsv`
+14. 若结果变好，则推进分支、保留 commit
+15. 若结果相同或更差，则 `git reset` 回滚到开始前状态
+16. 将尝试内容、来源灵感、失败原因与结论写入 `notes.md`
+17. 继续下一个想法
 
 ---
 
@@ -654,7 +665,17 @@ tail -n 50 run.log
 * `reference_max_steps=50000`
 * `compare_stop_step=1000`
 
-### 16.3 `results.tsv` 表头
+### 16.3 一次完整实验的定义
+
+对 `exp009` 而言，一次完整实验必须同时满足：
+
+* 当前候选模型完成双细胞运行
+* `results.tsv` 中写出一条 `status=ok` 结果
+* 该结果对应当前候选，而不是旧结果或别的运行残留
+
+如果只是因为低级代码错误写出 `status=failed`，这条记录可以保留用于排错，但**不能**把它当成一次已经完成的结构尝试。
+
+### 16.4 `results.tsv` 表头
 
 TSV 使用 tab 分隔，不使用逗号。
 
@@ -662,7 +683,7 @@ TSV 使用 tab 分隔，不使用逗号。
 case_name	model_name	commit	run_name	run_dir	status	val_mse	test_mse	test_mae	test_pearson	training_seconds	total_seconds	peak_vram_gb	num_steps	stop_reason	gm12878_val_mse	gm12878_test_mse	gm12878_test_mae	gm12878_test_pearson	k562_val_mse	k562_test_mse	k562_test_mae	k562_test_pearson	dualcell_gate_pass	dualcell_gate_reason	dualcell_worst_mse_ratio	dualcell_worst_mae_ratio	dualcell_worst_pearson_ratio	notes	command
 ```
 
-### 16.4 `results.tsv` 额外要求
+### 16.5 `results.tsv` 额外要求
 
 对 `exp009` 需额外注意：
 
@@ -710,11 +731,26 @@ case_name	model_name	commit	run_name	run_dir	status	val_mse	test_mse	test_mae	te
 * shape 错误
 * 明显的并行逻辑 bug
 
-修复后重新运行。
+这些都属于**必须继续修复的实现错误**。
+
+出现这类错误时：
+
+* 不得把当前候选视为已经完成一次实验
+* 不得因为已经写入一条 `failed` 就直接切到下一个方向
+* 必须继续修复同一个候选，并重新运行
+* 只有在该候选真正产出 `status=ok`，或者经过多次修复后仍无法跑通时，才允许结束这一轮
 
 ### 18.2 想法本身有问题
 
-如果多次修复后仍然无法正常运行，或者结构本身明显不合理，则直接放弃该想法，记录失败原因，并继续下一个方向。
+如果多次修复后仍然无法正常运行，或者结构本身明显不合理，则可以放弃该想法。
+
+但这里的前提是：
+
+* 已经明确区分“低级实现错误”和“结构本身不成立”
+* 已经做过必要的修复尝试
+* 已经确认不是机器状态问题
+
+只有满足这些前提后，才允许把该候选作为一次最终失败记录写入 `results.tsv`，并进入下一个方向。
 
 ### 18.3 机器状态问题
 
