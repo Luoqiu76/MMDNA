@@ -75,9 +75,9 @@ CONFIG_DIR = SEQ2EXP_ROOT / "configs"
 CONFIG_NAME = "config"
 
 LOCAL_BASELINE_CASE_NAME = "baseline_bimamba_signal_dualcell_parallel_20k_bs8_1kstop_sched50k_fullvaltest_eval24"
-CASE_NAME = LOCAL_BASELINE_CASE_NAME
-MODEL_CONFIG_NAME = "gene_express_bi_mamba"
-EXPERIMENT_NOTES = "exp009 当前默认研究模型为 GeneExpBiMamba（Caduceus with signals baseline）；一次实验会让 GM12878 与 K562 双细胞并行双卡运行；训练配置显式按 50000 step 长跑口径组织，scheduler 也保持 50k 口径；但比较时只取每个细胞系前 1000 step 的结果并在 1000 step 主动停止，val_check_interval=200；dual-cell gate 会优先使用本地 results.tsv 中的 BiMamba-with-signals 50k-sched 1k baseline，如尚未生成则暂时回退到 2026-03-28 导入的仓库原始 5k step 双细胞结果；results.tsv 主列写双细胞最差值，不做算术平均；只有两个细胞各自都优于各自 baseline 才算真正过线"
+CASE_NAME = "hierarchical_signal_chunker_dualcell_parallel_20k_bs8_1kstop_sched50k_fullvaltest_eval24"
+MODEL_CONFIG_NAME = "mm_tokenize_0323_family"
+EXPERIMENT_NOTES = "exp009 本轮实验模型为 HierarchicalMultiResSignalChunkerModel：让表观信号直接参与分层 chunk 边界提出与多分辨率 token 压缩，并把 boundary_downsample 提到 64 以提高边界图分辨率；结构动机主要参考 TokenLearner 的自适应 token 选择、MViT 的层级多尺度特征金字塔，以及 EPInformer 的 promoter-enhancer 多模态整合；一次实验会让 GM12878 与 K562 双细胞并行双卡运行；训练配置显式按 50000 step 长跑口径组织，scheduler 也保持 50k 口径；但比较时只取每个细胞系前 1000 step 的结果并在 1000 step 主动停止，val_check_interval=200；dual-cell gate 会优先使用本地 results.tsv 中的 BiMamba-with-signals 50k-sched 1k baseline，如尚未生成则暂时回退到 2026-03-28 导入的仓库原始 5k step 双细胞结果；results.tsv 主列写双细胞最差值，不做算术平均；只有两个细胞各自都优于各自 baseline 才算真正过线"
 
 LONGRUN_REFERENCE_MAX_STEPS = 50000
 COMPARE_STOP_STEP = 1000
@@ -134,8 +134,12 @@ BASE_OVERRIDES_TEMPLATE = [
 ]
 
 MODEL_OVERRIDES = [
-    "task=gene_pred",
-    "model.config.n_layer=4",
+    "task=mm_tokenize_0323_gene_pred",
+    "model._name_=HierarchicalMultiResSignalChunkerModel",
+    "model.config.seq_range=20000",
+    "model.pre_token_backbone.config.n_layer=4",
+    "model.post_token_backbone.config.n_layer=2",
+    "model.boundary_downsample=64",
 ]
 
 # ==== 研究方向约束 ====
@@ -1280,11 +1284,13 @@ def build_local_model(model_cfg):
         model_cls = hydra.utils.get_class(registry.model[model_name])
         return model_cls(config, **model_hparams)
     if model_name != "BiMambaMIRNP":
-        model_cfg_copy = copy.deepcopy(model_cfg)
-        config = model_cfg_copy.get("config")
-        if OmegaConf.is_dict(config) and config.get("_target_") is not None:
-            model_cfg_copy["config"] = hydra.utils.instantiate(config)
-        return utils.instantiate(registry.model, model_cfg_copy)
+        model_hparams = OmegaConf.to_container(model_cfg, resolve=True)
+        model_name = model_hparams.pop("_name_")
+        config = model_hparams.get("config")
+        if isinstance(config, dict) and config.get("_target_") is not None:
+            model_hparams["config"] = hydra.utils.instantiate(config)
+        model_cls = hydra.utils.get_class(registry.model[model_name])
+        return model_cls(**model_hparams)
     model_hparams = OmegaConf.to_container(model_cfg, resolve=True)
     model_hparams.pop("_name_")
     config = model_hparams.pop("config")
