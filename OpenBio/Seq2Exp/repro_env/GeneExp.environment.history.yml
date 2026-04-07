@@ -1,0 +1,14 @@
+name: GeneExp
+channels:
+  - defaults
+dependencies:
+  - python=3.9
+  - pytorch==2.1.1
+  - pytorch-cuda=11.8
+  - torchvision==0.16.1
+  - torchaudio==2.1.1
+  - mkl[version='<2025']
+  - mkl-service[version='<3']
+  - gcc_linux-64=11
+  - gxx_linux-64=11
+prefix: /home/ytshi/.conda/envs/GeneExp
