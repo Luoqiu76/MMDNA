@@ -8,5 +8,5 @@ OpenDFT/QHBench/QH9/test_codes/*
 OpenMI/**/seq/
 OpenMI/**/train_test.sh
 OpenMI/**/generate_test.sh
-
+OpenBio/Seq2Exp_launcher_clean_*/
 

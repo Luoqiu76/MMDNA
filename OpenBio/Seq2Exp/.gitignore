@@ -4,8 +4,14 @@ pretrained/
 wandb/
 autoresearch/loop_runs/
 autoresearch/eval_runs/
+autoresearch/longrun_runs/
+autoresearch/onlytest_runs/
 autoresearch/orgs/*/run.log
 autoresearch/orgs/*/run_*.log
+autoresearch/orgs/*/wait_*.log
+.lr_find_*.ckpt
+download_k562_required_data_*.log
+tmp_k562_lfs_progress/
 
 # Python caches
 __pycache__/
